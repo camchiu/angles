@@ -66,13 +66,14 @@ for ii in range(len(gaia_iso_list)):
     chunks = [group.reset_index(drop = True) for _, group in iso.groupby(chunk_points)]
     for cc in range(len(chunks)):
         age_iso = chunks[cc]
-        age_iso = age_iso[age_iso["EEP"] < 810]
-        iso_masses = age_iso["initial_mass"].values
+        # age_iso = age_iso[age_iso["EEP"] < 810]
+        iso_init_masses = age_iso["initial_mass"].values
+        iso_star_masses = age_iso["star_mass"].values
 
         # delta m
-        sort_idx = np.argsort(iso_masses)
+        sort_idx = np.argsort(iso_init_masses)
         unsort_idx = np.argsort(sort_idx)
-        sorted_m = iso_masses[sort_idx]
+        sorted_m = iso_init_masses[sort_idx]
         delta_m_sorted = np.gradient(sorted_m)
         delta_m = delta_m_sorted[unsort_idx]
 
@@ -84,8 +85,8 @@ for ii in range(len(gaia_iso_list)):
             if mm == 0:
                 dm1 = 0
             if mm == (len(delta_m)-1):
-                dm2 = m_max-iso_masses[mm]
-            imf[mm] = scipy.integrate.quad(kroupa_imf, iso_masses[mm] - dm1, iso_masses[mm] + dm2)[0]
+                dm2 = m_max-iso_init_masses[mm]
+            imf[mm] = scipy.integrate.quad(kroupa_imf, iso_init_masses[mm] - dm1, iso_init_masses[mm] + dm2)[0]
 
         # weights
         wj_unnorm = imf
@@ -95,7 +96,9 @@ for ii in range(len(gaia_iso_list)):
         age_iso["delta_m"]    = delta_m
         age_iso["imf_weight"] = imf
         age_iso["weight"]     = wj_norm
-        age_iso["nstarmstar"] = scipy.integrate.quad(kroupa_imf_m, 0.1, m_max)[0] / scipy.integrate.quad(kroupa_imf, 0.1, m_max)[0]
+        age_iso["nstarmstar_living"] = np.sum(wj_norm * iso_star_masses)
+        age_iso["nstarmstar_initial"] = scipy.integrate.quad(kroupa_imf_m, 0.1, m_max)[0] / scipy.integrate.quad(kroupa_imf, 0.1, m_max)[0]
+        age_iso["nstarmstar_dead"] = age_iso["nstarmstar_initial"] - age_iso["nstarmstar_living"]
 
         if cc == 0:
             isochrone = age_iso
@@ -103,5 +106,5 @@ for ii in range(len(gaia_iso_list)):
             isochrone = pd.concat((isochrone, age_iso))
 
     # save merged isochrone
-    new_name = "data/isochrones/combined_mist/" + gaia_iso_list[ii][:38] + ".csv"
+    new_name = "data/isochrones/" + gaia_iso_list[ii][:38] + ".csv"
     isochrone.to_csv(new_name)
