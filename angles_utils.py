@@ -171,14 +171,22 @@ bayestar_query = None
 edenhofer_query = None
 decaps_query = None
 
-def init_dust():
+def init_dust_parent():
     global bayestar_query
     global edenhofer_query
+
+    if bayestar_query is None:
+        bayestar_query = BayestarQuery()
+
+    if edenhofer_query is None:
+        edenhofer_query = Edenhofer2023Query(integrated=True)
+
+
+def init_dust_worker():
     global decaps_query
 
-    bayestar_query = BayestarQuery()
-    edenhofer_query = Edenhofer2023Query(integrated=True)
-    decaps_query = DECaPSQueryLite(mean_only=True)
+    if decaps_query is None:
+        decaps_query = DECaPSQueryLite(mean_only=True)
 
 # bayestar_query = BayestarQuery() # BayestarWebQuery(version = 'bayestar2019')
 # edenhofer_query = Edenhofer2023Query(integrated = True)
@@ -491,7 +499,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel = 30, n_dim = 
     # torus mapping from J, theta --> x, v
     xv_out = action_mapper(point = act_ang, frequencies = False)
 
-    # retry with good action values if NaN values
+    # retry with good action values if NaN values or weird Y=0 line
     nan_zeros = np.isnan(xv_out).any(axis = 1) | (xv_out[:, 1] == 0)
 
     if (np.sum(nan_zeros) > 0) & (J_patch > 1):
@@ -600,8 +608,8 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
     bestnorm = np.sum(data) / np.sum(model)
 
     # find mass of pixel
-    nstar2mstar = np.median(isochrone["nstarmstar_living"])
-    Jpixel_mass = bestnorm * nstar2mstar
+    nstar2mstar_living = np.median(isochrone["nstarmstar_living"])
+    Jpixel_mass = bestnorm * nstar2mstar_living
     Jpixel_mass_err = Jpixel_mass / np.sqrt(np.sum(data))
 
     # plot
