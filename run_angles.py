@@ -23,7 +23,7 @@ import multiprocessing
 Jlims = np.array([angles_utils.trans_action([0.001, 10000]),
                   angles_utils.trans_action([0.001, 10000]),
                   [-5000, 3000]])
-nbin_J = [42, 42, 96]
+nbin_J = [21, 21, 48]
 
 Jdata = np.load("data/cut_data/Jdata_25_gap/J_hia_mh20.npy")
 Jdata_hist, J_binning = np.histogramdd(Jdata, bins = nbin_J, range = Jlims)
@@ -59,7 +59,7 @@ for mm in range(nbin_mh):
                "log_Teff": iso_pd["log_Teff"].values,
                "log_g": iso_pd["log_g"].values,
                "weight": iso_pd["weight"].values,
-               "nstarmstar": iso_pd["nstarmstar"].values}
+               "nstarmstar_living": iso_pd["nstarmstar_living"].values}
         
         # save to cache
         iso_cache[(mm, alpha)] = iso
@@ -82,13 +82,42 @@ for mm in range(nbin_mh):
 # ### ### ### ###
 
 ##############
-NANG = 15
+NANG = 20
+run = "25"
 ##############
 
+MJ = MJerr = Ndat = None
+NN = NJ = SF = None
+X = Y = Z = None
+VX = VY = VZ = None
+
 ### LOOP ###
+angles_utils.init_dust_parent()
+
 def init_worker():
-    angles_utils.init_dust()
+    global MJ, MJerr, Ndat
+    global NN, NJ, SF
+    global X, Y, Z
+    global VX, VY, VZ
+
+    angles_utils.init_dust_worker()
     angles_utils.init_agama()
+
+    MJ = np.load(f"output/run{run}/MJ.npy", mmap_mode="r+")
+    MJerr = np.load(f"output/run{run}/MJerr.npy", mmap_mode="r+")
+    Ndat = np.load(f"output/run{run}/Ndat.npy", mmap_mode="r+")
+
+    NN = np.load(f"output/run{run}/NN.npy", mmap_mode="r+")
+    NJ = np.load(f"output/run{run}/NJ.npy", mmap_mode="r+")
+    SF = np.load(f"output/run{run}/SF.npy", mmap_mode="r+")
+
+    X = np.load(f"output/run{run}/X.npy", mmap_mode="r+")
+    Y = np.load(f"output/run{run}/Y.npy", mmap_mode="r+")
+    Z = np.load(f"output/run{run}/Z.npy", mmap_mode="r+")
+
+    VX = np.load(f"output/run{run}/VX.npy", mmap_mode="r+")
+    VY = np.load(f"output/run{run}/VY.npy", mmap_mode="r+")
+    VZ = np.load(f"output/run{run}/VZ.npy", mmap_mode="r+")
 
 def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     MJ_local    = np.zeros((nbin_J[2], nbin_mh, 3))
@@ -108,7 +137,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     for kk in range(nbin_J[2]):
         # query dust for action
         action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
-        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = 5)
+        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = 30)
 
         # save action/angle reprojections
         if (coord == [0]): # agama failed
@@ -170,8 +199,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                 NJ_local[kk, mm, aa]    = bestnorm
                 SF_local[kk, mm, aa]    = np.nansum(sf_grid_sum)
                 
-        gc.collect()
-
+    gc.collect()
     return MJ_local, MJerr_local, Ndat_local, NN_local, NJ_local, SF_local, X_local, Y_local, Z_local, VX_local, VY_local, VZ_local
 
 def create_vals(n_ii, n_jj):
@@ -190,77 +218,99 @@ def run_loop(output):
     ii, jj = output[0], output[1]
     
     print(f"START {ii} {jj}", flush=True)
-    results = run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals)
+
+    res = run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals)
+
+    MJ[ii, jj]    = res[0]
+    MJerr[ii, jj] = res[1]
+    Ndat[ii, jj]  = res[2]
+
+    NN[ii, jj] = res[3]
+    NJ[ii, jj] = res[4]
+    SF[ii, jj] = res[5]
+
+    X[ii, jj] = res[6]
+    Y[ii, jj] = res[7]
+    Z[ii, jj] = res[8]
+
+    VX[ii, jj] = res[9]
+    VY[ii, jj] = res[10]
+    VZ[ii, jj] = res[11]
+
     print(f"DONE {ii} {jj}", flush=True)
 
-    return ii, jj, results
+    return ii, jj, res
 
 if __name__ == "__main__":
     multiprocessing.set_start_method("fork")
 
-    n = 48
+    n = 32
     if n <= 192:
+        MJ = np.lib.format.open_memmap(f"output/run{run}/MJ.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+        MJerr = np.lib.format.open_memmap(f"output/run{run}/MJerr.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+        Ndat = np.lib.format.open_memmap(f"output/run{run}/Ndat.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+            
+        NN = np.lib.format.open_memmap(f"output/run{run}/NN.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+        NJ = np.lib.format.open_memmap(f"output/run{run}/NJ.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+        SF = np.lib.format.open_memmap(f"output/run{run}/SF.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
+            
+        X = np.lib.format.open_memmap(f"output/run{run}/X.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+        Y = np.lib.format.open_memmap(f"output/run{run}/Y.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+        Z = np.lib.format.open_memmap(f"output/run{run}/Z.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+            
+        VX = np.lib.format.open_memmap(f"output/run{run}/VX.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+        VY = np.lib.format.open_memmap(f"output/run{run}/VY.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+        VZ = np.lib.format.open_memmap(f"output/run{run}/VZ.npy", mode="w+", dtype=np.float32, 
+                                           shape=(nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
+
         with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20) as pool:
             loop_vals = create_vals(nbin_J[0], nbin_J[1])
-
-            # results = pool.map(run_loop, loop_vals)
         
-            MJ    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-            MJerr = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-            Ndat  = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-
-            NN    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-            NJ    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-            SF    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3))
-
-            X     = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-            Y     = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-            Z     = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-
-            VX    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-            VY    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-            VZ    = np.zeros((nbin_J[0], nbin_J[1], nbin_J[2], NANG**3))
-
             for count, (ii, jj, res) in enumerate(pool.imap_unordered(run_loop, loop_vals), start=1):
                 print(f"Finished {count}/{len(loop_vals)}: {ii} {jj}", flush=True)
                 
-                MJ[ii, jj, :, :, :]    = res[0]
-                MJerr[ii, jj, :, :, :] = res[1]
-                Ndat[ii, jj, :, :, :]  = res[2]
+                if count % 200 == 0:
+                    MJ.flush()
+                    MJerr.flush()
+                    Ndat.flush()
 
-                NN[ii, jj, :, :, :]    = res[3]
-                NJ[ii, jj, :, :, :]    = res[4]
-                SF[ii, jj, :, :, :]    = res[5]
+                    NN.flush()
+                    NJ.flush()
+                    SF.flush()
 
-                X[ii, jj, :, :]        = res[6]
-                Y[ii, jj, :, :]        = res[7]
-                Z[ii, jj, :, :]        = res[8]
+                    X.flush()
+                    Y.flush()
+                    Z.flush()
 
-                VX[ii, jj, :, :]       = res[9]
-                VY[ii, jj, :, :]       = res[10]
-                VZ[ii, jj, :, :]       = res[11]
-
-                # save checkpoint every 10 completed bins
-                if count % 10 == 0:
-                    np.save("output/run21/MJ_checkpoint.npy", MJ)
-                    np.save("output/run21/Ndat_checkpoint.npy", Ndat)
-                    np.save("output/run21/SF_checkpoint.npy", SF)
+                    VX.flush()
+                    VY.flush()
+                    VZ.flush()
     
-        print(np.nansum(Ndat[SF > 0] / SF[SF > 0]) * 0.637712 / 1e10)
         print(np.nansum(MJ) / 1e10)
 
-        np.save("output/run21/MJ", MJ)
-        np.save("output/run21/MJerr", MJerr)
-        np.save("output/run21/Ndat", Ndat)
+        # np.save("output/run24/MJ", MJ)
+        # np.save("output/run24/MJerr", MJerr)
+        # np.save("output/run24/Ndat", Ndat)
 
-        np.save("output/run21/NN", NN)
-        np.save("output/run21/NJ", NJ)
-        np.save("output/run21/SF", SF)
+        # np.save("output/run24/NN", NN)
+        # np.save("output/run24/NJ", NJ)
+        # np.save("output/run24/SF", SF)
 
-        np.save("output/run21/X", X)
-        np.save("output/run21/Y", Y)
-        np.save("output/run21/Z", Z)
+        # np.save("output/run24/X", X)
+        # np.save("output/run24/Y", Y)
+        # np.save("output/run24/Z", Z)
 
-        np.save("output/run21/VX", VX)
-        np.save("output/run21/VY", VY)
-        np.save("output/run21/VZ", VZ)
+        # np.save("output/run24/VX", VX)
+        # np.save("output/run24/VY", VY)
+        # np.save("output/run24/VZ", VZ)

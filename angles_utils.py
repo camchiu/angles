@@ -492,10 +492,12 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel = 30, n_dim = 
     xv_out = action_mapper(point = act_ang, frequencies = False)
 
     # retry with good action values if NaN values
-    if (np.sum(np.isnan(xv_out)) > 0) & (J_patch > 1):
-        bad_Jr = np.unique(act_ang[np.isnan(xv_out).any(axis = 1), 0])
-        bad_Jz = np.unique(act_ang[np.isnan(xv_out).any(axis = 1), 1])
-        bad_Jp = np.unique(act_ang[np.isnan(xv_out).any(axis = 1), 2])
+    nan_zeros = np.isnan(xv_out).any(axis = 1) | (xv_out[:, 1] == 0)
+
+    if (np.sum(nan_zeros) > 0) & (J_patch > 1):
+        bad_Jr = np.unique(act_ang[nan_zeros, 0])
+        bad_Jz = np.unique(act_ang[nan_zeros, 1])
+        bad_Jp = np.unique(act_ang[nan_zeros, 2])
         
         Jr_good = np.array(list(itertools.islice(itertools.cycle(Jr_vals[~np.isin(Jr_vals, bad_Jr)]), n_pixel**n_dim)))
         Jz_good = np.array(list(itertools.islice(itertools.cycle(Jz_vals[~np.isin(Jz_vals, bad_Jz)]), n_pixel**n_dim)))
@@ -598,7 +600,7 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
     bestnorm = np.sum(data) / np.sum(model)
 
     # find mass of pixel
-    nstar2mstar = np.median(isochrone["nstarmstar"])
+    nstar2mstar = np.median(isochrone["nstarmstar_living"])
     Jpixel_mass = bestnorm * nstar2mstar
     Jpixel_mass_err = Jpixel_mass / np.sqrt(np.sum(data))
 
