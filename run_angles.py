@@ -156,13 +156,13 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                         sf_grid_sum = [0]
                         living_mass = [np.nan, np.nan]
                         remnant_mass = [np.nan, np.nan]
-                        n_used = 0
+                        n_model_nonzero = 0
 
                     elif np.nansum(T_hist) == 0: # no data in bin
                         sf_grid_sum = [0]
                         living_mass = [np.nan, np.nan]
                         remnant_mass = [np.nan, np.nan]
-                        n_used = 0
+                        n_model_nonzero = 0
                             
                     else:
                         # get cached isochrone
@@ -174,10 +174,10 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                         if (np.nansum(sf_grid_sum) == 0) | (np.nansum(T_hist) == 0):
                             living_mass = [0, 0]
                             remnant_mass = [0, 0]
-                            n_used = 0
+                            n_model_nonzero = 0
                             
                         else:
-                            __, living_mass, remnant_mass, n_used = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
+                            __, living_mass, remnant_mass, n_model_nonzero = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
 
                     MJ_local[kk, mm, aa]     = living_mass[0]
                     MJerr_local[kk, mm, aa]  = living_mass[1]
@@ -185,7 +185,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                     MJrerr_local[kk, mm, aa] = remnant_mass[1]
 
                     Ndat_local[kk, mm, aa]   = int(np.nansum(T_hist))
-                    NN_local[kk, mm, aa]     = n_used
+                    NN_local[kk, mm, aa]     = n_model_nonzero # stars in angle cells with nonzero model (diagnostic; all stars are used)
                     SF_local[kk, mm, aa]     = np.nansum(sf_grid_sum)
 
     gc.collect()

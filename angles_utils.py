@@ -673,31 +673,50 @@ def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30,
 
     return sf_grid_sum
 
+def model_sum_variance(model_grid):
+    # Variance of sum(model_grid) from Monte Carlo sampling of the orbit. model_J_dust draws one random
+    # (J, theta) sample per angle cell, so each cell value is a one-sample estimate. Treat each 2x2x2 block
+    # of cells as one stratum with 8 samples ("collapsed strata"): var(block sum) ~ 8 * s^2 within the block.
+    # This slightly overestimates the variance (it also counts real variation across the block).
+    n = model_grid.shape[0]
+    if (n % 2 != 0) or (model_grid.shape != (n, n, n)):
+        raise ValueError(f"model_sum_variance needs an even, cubic angle grid; got {model_grid.shape}")
+
+    blocks = model_grid.reshape(n // 2, 2, n // 2, 2, n // 2, 2).transpose(0, 2, 4, 1, 3, 5).reshape(-1, 8)
+    return np.sum(8 * np.var(blocks, axis = 1, ddof = 1))
+
 def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True):
     # unravel data, model
     data = data_grid.ravel()
     model = model_grid.ravel()
-    
-    # only check where model > 0
-    nonzero_mask = (model > 0)
-    data  = data[nonzero_mask]
-    model = model[nonzero_mask]
 
     # check if model or grid has all zeros
     if (np.nansum(model) == 0) | (np.nansum(data) == 0):
         return 0, [0, 0], [0, 0], 0
 
-    # ratio for Poisson likelihood
-    bestnorm = np.sum(data) / np.sum(model)
+    # With a single normalisation, the Poisson likelihood over angle cells is maximised at
+    # N_J = N_obs / P, where P = sum(model) is the fraction of living stars on this orbit that are observed.
+    # All observed stars are used: model == 0 in a cell only means its single sample missed the observable
+    # region, so dropping those stars (as an earlier version did) biased N_J low.
+    N_obs = np.sum(data)
+    P = np.sum(model)
+    bestnorm = N_obs / P
+
+    # stars in cells where the model is nonzero (saved as NN); Ndat - NN stars fall where the model is zero,
+    # a diagnostic of sampling noise or data-model mismatch
+    n_model_nonzero = int(np.sum(data[model > 0]))
+
+    # fractional error: Poisson on N_obs plus Monte Carlo sampling of P
+    frac_err = np.sqrt(1 / N_obs + model_sum_variance(model_grid) / P**2)
 
     # find mass of pixel
     nstar2mstar_living = np.median(isochrone["nstarmstar_living"])
     nstar2mstar_remnant = np.median(isochrone["nstarmstar_remnant"])
     Jpixel_living = bestnorm * nstar2mstar_living
-    Jpixel_living_err = Jpixel_living / np.sqrt(np.sum(data))
+    Jpixel_living_err = Jpixel_living * frac_err
 
     Jpixel_remnant = bestnorm * nstar2mstar_remnant
-    Jpixel_remnant_err = Jpixel_remnant / np.sqrt(np.sum(data))
+    Jpixel_remnant_err = Jpixel_remnant * frac_err
 
     # plot
     if plot:
@@ -716,4 +735,4 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
                      title = r"Normalized Residuals: $N_{\rm obs}" + par + r"$ - N_J \cdot N_{\rm pred}" + par, # + "\nSkew = {:.2f}, Poisson deviance = {}".format(skew, int(poisson_deviance)), 
                      equal_lims = True, perc = 97, cmap = "RdBu")
 
-    return bestnorm, [Jpixel_living, Jpixel_living_err], [Jpixel_remnant, Jpixel_remnant_err], int(np.sum(data))
+    return bestnorm, [Jpixel_living, Jpixel_living_err], [Jpixel_remnant, Jpixel_remnant_err], n_model_nonzero
