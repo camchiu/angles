@@ -130,7 +130,9 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     for kk in range(nbin_J[2]):
         # query dust for action
         action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
-        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG)
+        # one independent action tuple per angle cell (J_patch = NANG**3): averages P over the action bin with
+        # 8000 draws instead of 20, and keeps angle cells independent as model_sum_variance assumes
+        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
 
         # save action/angle reprojections
         if (coord == [0]): # agama failed

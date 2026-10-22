@@ -677,7 +677,9 @@ def model_sum_variance(model_grid):
     # Variance of sum(model_grid) from Monte Carlo sampling of the orbit. model_J_dust draws one random
     # (J, theta) sample per angle cell, so each cell value is a one-sample estimate. Treat each 2x2x2 block
     # of cells as one stratum with 8 samples ("collapsed strata"): var(block sum) ~ 8 * s^2 within the block.
-    # This slightly overestimates the variance (it also counts real variation across the block).
+    # This slightly overestimates the variance (it also counts real variation across the block), PROVIDED each
+    # cell has its own independent J draw (J_patch = n_pixel**3 in run_angles.py). If J tuples are shared across
+    # cells, the J-sampling noise is correlated between cells and this underestimates it.
     n = model_grid.shape[0]
     if (n % 2 != 0) or (model_grid.shape != (n, n, n)):
         raise ValueError(f"model_sum_variance needs an even, cubic angle grid; got {model_grid.shape}")
