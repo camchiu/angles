@@ -1,0 +1,212 @@
+# Build the selection function used by the model (angles_utils.get_xp_sf), the product of two measured factors:
+#
+#     S(pixel, G, G-RP) = S_xprv * S_ab
+#     S_xprv = P(has_xp_continuous and radial_velocity is not null | Gaia source with G, G-RP, pixel)
+#     S_ab   = P(AspGap [M/H] and [alpha/M] both available | A23 Table 2 giant with RV and BP < 16.5, G, G-RP, pixel)
+#
+# Conditioning on G and G-RP (rather than BP alone) follows the RVS selection, which is set by G_RVS and therefore
+# by both magnitude and colour (Castro-Ginard et al. 2023). S_ab is the abundance-catalogue completeness: the
+# sample requires finite [M/H] and [alpha/M] (2-format-data.py), and about 14% of otherwise-selected giants lack
+# them, more in the plane and at faint G. The deterministic sample cuts (BP < 16.5, parallax, Teff, logg, W1) are
+# applied separately in angles_utils.gaia_sf, so they are NOT folded in here. Not included: the completeness of the
+# CatWISE crossmatch that A23 Table 2 requires (it cannot be measured from Table 2 itself).
+#
+# Steps:
+#   1. download binned Gaia counts (n sources, k with XP and RV) from the archive, in sky chunks, cached to disk;
+#      bin the A23 + AspGap table (n giants with RV and BP < 16.5, k with abundances) on the same grid
+#   2. smooth k and n with the same Gaussian kernel in (G, G-RP) within each healpixel, and shrink sparse
+#      healpixels towards their parent pixel (hierarchical, nested), so that each factor = k_smooth / n_smooth
+#      stays well defined and low-noise everywhere
+#   3. save S, both factors, the raw counts and all settings to data/selection_function/xp_rv_sf.npz
+#
+# The smoothing widths and shrinkage strengths were chosen by held-out likelihood on independent random halves
+# (MOD(random_index, 2) for Gaia; a seeded random split for the A23 table); see 3-validate-selection-function.py,
+# which also produces the validation figures.
+
+import os
+import time
+import numpy as np
+import pandas as pd
+import healpy as hp
+from scipy.ndimage import gaussian_filter
+
+OUT_DIR    = "data/selection_function"
+COUNTS_DIR = f"{OUT_DIR}/counts"
+SF_FILE    = f"{OUT_DIR}/xp_rv_sf.npz"
+AB_TABLE   = "data/gaia_data/combined_full_table.parquet" # A23 Table 2 + AspGap, written by 2-format-data.py
+AB_COUNTS  = f"{OUT_DIR}/abundance_counts.npz"
+
+HP_LEVEL    = 4                  # healpix level of the map (nside = 16), nested ordering, ICRS (as GAIA_HEALPIX_INDEX)
+CHUNK_LEVEL = 2                  # download in 192 sky chunks (level-2 pixels) to keep each archive job small
+G_LO, G_HI, DG = 6.0, 16.5, 0.1  # G magnitude grid
+C_LO, C_HI, DC = -0.5, 4.0, 0.1  # G - RP colour grid
+
+# smoothing (in units of grid bins) and shrinkage strength (pseudo-counts), chosen by 3-validate-selection-function.py:
+# best held-out likelihood among settings with held-out pull std < 1.15 in every Galactic region and (XP+RV) < 5%
+# bias at a sharp cutoff. The XP+RV factor gets no (G, G-RP) smoothing, because the RVS magnitude cutoff is sharper
+# than one 0.1 mag bin; noise is controlled by sky shrinkage alone. Rerun the validation if the grid changes.
+SIGMA_G = 0
+SIGMA_C = 0
+ALPHA   = 3
+SIGMA_G_AB = 2 # same, for the abundance-completeness factor (no sharp edges)
+SIGMA_C_AB = 0
+ALPHA_AB   = 3
+
+SELECTION = "has_xp_continuous AND radial_velocity IS NOT NULL"
+
+N_PIX = 12 * 4**HP_LEVEL
+N_G   = int(round((G_HI - G_LO) / DG))
+N_C   = int(round((C_HI - C_LO) / DC))
+g_edges = G_LO + DG * np.arange(N_G + 1)
+c_edges = C_LO + DC * np.arange(N_C + 1)
+
+def chunk_query(chunk):
+    # source_id encodes the level-12 nested ICRS healpix index as source_id // 2^35, so a level-L pixel is a
+    # contiguous source_id range (fast on the archive). MOD(random_index, 2) splits Gaia into two independent
+    # random halves (random_index is Gaia's random permutation index; source_id itself is almost always even).
+    span = 4**(12 - CHUNK_LEVEL) * 2**35
+    return f"""
+    SELECT to_integer(GAIA_HEALPIX_INDEX({HP_LEVEL}, source_id)) AS ipix,
+           to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
+           to_integer(FLOOR((g_rp - {C_LO}) / {DC})) AS ic,
+           to_integer(MOD(random_index, 2)) AS half,
+           COUNT(*) AS n,
+           SUM(to_integer(IF_THEN_ELSE('{SELECTION}', 1.0, 0.0))) AS k,
+           SUM(to_integer(IF_THEN_ELSE('radial_velocity IS NOT NULL', 1.0, 0.0))) AS k_rv,
+           SUM(to_integer(IF_THEN_ELSE('has_xp_continuous', 1.0, 0.0))) AS k_xp
+    FROM gaiadr3.gaia_source
+    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+      AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI}
+      AND g_rp > {C_LO} AND g_rp < {C_HI}
+    GROUP BY ipix, ig, ic, half
+    """
+
+def download_counts(max_tries = 5):
+    from astroquery.gaia import Gaia
+    os.makedirs(COUNTS_DIR, exist_ok = True)
+    n_chunks = 12 * 4**CHUNK_LEVEL
+
+    for chunk in range(n_chunks):
+        path = f"{COUNTS_DIR}/chunk_{chunk:03d}.csv"
+        if os.path.exists(path):
+            continue
+
+        for attempt in range(max_tries):
+            try:
+                df = Gaia.launch_job_async(chunk_query(chunk)).get_results().to_pandas()
+                df.to_csv(path + ".tmp", index = False)
+                os.replace(path + ".tmp", path) # only complete chunks are ever cached
+                print(f"chunk {chunk + 1}/{n_chunks}: {len(df)} bins, {df['n'].sum()} sources", flush = True)
+                break
+            except Exception as err:
+                print(f"chunk {chunk}: attempt {attempt + 1} failed ({err}); retrying", flush = True)
+                time.sleep(30 * (attempt + 1))
+        else:
+            raise RuntimeError(f"chunk {chunk} failed {max_tries} times; rerun to resume from the cached chunks")
+
+def load_counts():
+    # returns n, k with shape (2 halves, N_PIX, N_G, N_C)
+    n_chunks = 12 * 4**CHUNK_LEVEL
+    missing = [cc for cc in range(n_chunks) if not os.path.exists(f"{COUNTS_DIR}/chunk_{cc:03d}.csv")]
+    if missing:
+        raise RuntimeError(f"{len(missing)} count chunks missing (e.g. {missing[:5]}); run download_counts()")
+
+    df = pd.concat([pd.read_csv(f"{COUNTS_DIR}/chunk_{cc:03d}.csv") for cc in range(n_chunks)], ignore_index = True)
+    ok = (df["ig"] >= 0) & (df["ig"] < N_G) & (df["ic"] >= 0) & (df["ic"] < N_C)
+    df = df[ok]
+
+    n = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    k = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    idx = (df["half"].values, df["ipix"].values, df["ig"].values, df["ic"].values)
+    np.add.at(n, idx, df["n"].values)
+    np.add.at(k, idx, df["k"].values)
+
+    # the validation relies on two independent random halves of similar size
+    frac_half0 = n[0].sum() / n.sum()
+    if not (0.49 < frac_half0 < 0.51):
+        raise RuntimeError(f"half 0 holds {frac_half0:.3f} of sources; the random split is broken")
+    return n, k
+
+def abundance_counts(table_path = AB_TABLE, seed = 0):
+    # Bin the A23 Table 2 + AspGap table on the selection-function grid: n = giants with RV and BP < 16.5,
+    # k = those with finite AspGap [M/H] and [alpha/M]. Two random halves (seeded) for validation.
+    df = pd.read_parquet(table_path, columns = ["ra", "dec", "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag",
+                                                "radial_velocity", "mh", "am"])
+    G, C = df["phot_g_mean_mag"].values, (df["phot_g_mean_mag"] - df["phot_rp_mean_mag"]).values
+    parent = np.isfinite(df["radial_velocity"].values) & (df["phot_bp_mean_mag"].values < 16.5) & np.isfinite(G) & np.isfinite(C)
+    has_ab = np.isfinite(df["mh"].values) & np.isfinite(df["am"].values)
+
+    ipix = hp.ang2pix(2**HP_LEVEL, df["ra"].values, df["dec"].values, nest = True, lonlat = True)
+    ig = np.where(parent, np.floor((G - G_LO) / DG), -1).astype(int) # -1 (dropped) for non-parent or NaN rows
+    ic = np.where(parent, np.floor((C - C_LO) / DC), -1).astype(int)
+    ok = parent & (ig >= 0) & (ig < N_G) & (ic >= 0) & (ic < N_C)
+    half = np.random.default_rng(seed).integers(0, 2, len(df))
+
+    n = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    k = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    idx = (half[ok], ipix[ok], ig[ok], ic[ok])
+    np.add.at(n, idx, 1)
+    np.add.at(k, idx, has_ab[ok].astype(np.float32))
+    np.savez_compressed(AB_COUNTS, n = n, k = k, table = table_path, seed = seed)
+    print(f"abundance completeness: {int(ok.sum())} giants with RV and BP < 16.5 on the grid, "
+          f"{has_ab[ok].mean():.3f} have AspGap [M/H] and [alpha/M]")
+    return n, k
+
+def load_abundance_counts():
+    if not os.path.exists(AB_COUNTS):
+        return abundance_counts()
+    f = np.load(AB_COUNTS)
+    return f["n"], f["k"]
+
+def smooth_sf(n, k, sigma_g = SIGMA_G, sigma_c = SIGMA_C, alpha = ALPHA, empty = 0.):
+    # n, k: (N_PIX, N_G, N_C) counts. Returns S with the same shape. `empty` is the value for (G, G-RP) bins with
+    # no sources anywhere on the sky.
+    # 1) Nadaraya-Watson in (G, G-RP): smooth k and n with the same kernel, so well-populated bins dominate and
+    #    empty bins borrow from their neighbours (zero padding outside the grid: there are no sources there).
+    sigma = (0, sigma_g, sigma_c)
+    n_s = gaussian_filter(n.astype(np.float64), sigma = sigma, mode = "constant") if (sigma_g or sigma_c) else n.astype(np.float64)
+    k_s = gaussian_filter(k.astype(np.float64), sigma = sigma, mode = "constant") if (sigma_g or sigma_c) else k.astype(np.float64)
+
+    # 2) hierarchical shrinkage on the nested sky: S_L = (k_L + alpha * S_parent) / (n_L + alpha), starting from the
+    #    all-sky value. Pixels with many sources keep their own value; sparse ones move towards their parent.
+    n_lev, k_lev = [n_s], [k_s]
+    for __ in range(HP_LEVEL):
+        n_lev.append(n_lev[-1].reshape(-1, 4, N_G, N_C).sum(axis = 1)) # nested: children of p are 4p..4p+3
+        k_lev.append(k_lev[-1].reshape(-1, 4, N_G, N_C).sum(axis = 1))
+    n_lev, k_lev = n_lev[::-1], k_lev[::-1] # level 0 (12 pixels) ... HP_LEVEL
+
+    # all-sky starting point: two pseudo-counts towards a prior, which is `empty` when that is a completeness (> 0,
+    # abundance factor) and 1/2 otherwise; (G, G-RP) bins with no sources anywhere get `empty`
+    prior = empty if empty > 0 else 0.5
+    n_sky, k_sky = n_lev[0].sum(axis = 0), k_lev[0].sum(axis = 0)
+    sf = np.broadcast_to(np.where(n_sky > 0, (k_sky + 2 * prior) / (n_sky + 2), empty), (12, N_G, N_C))
+    for lev in range(HP_LEVEL + 1):
+        parent = sf if lev == 0 else np.repeat(sf, 4, axis = 0)
+        sf = (k_lev[lev] + alpha * parent) / (n_lev[lev] + alpha)
+
+    return sf
+
+def build_factors(n, k, n_ab, k_ab):
+    # both factors from (summed or single-half) counts with the configured smoothing
+    sf_xprv = smooth_sf(n, k, SIGMA_G, SIGMA_C, ALPHA)
+    # giants outside the colour-magnitude range of the A23 table get the global abundance completeness
+    sf_ab = smooth_sf(n_ab, k_ab, SIGMA_G_AB, SIGMA_C_AB, ALPHA_AB, empty = k_ab.sum() / n_ab.sum())
+    return sf_xprv, sf_ab
+
+def build_sf():
+    n, k = load_counts()
+    n_ab, k_ab = load_abundance_counts()
+    sf_xprv, sf_ab = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0))
+    sf = sf_xprv * sf_ab
+    np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
+                        n = n.sum(axis = 0), k = k.sum(axis = 0), n_ab = n_ab.sum(axis = 0), k_ab = k_ab.sum(axis = 0),
+                        g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL, nest = True, frame = "icrs",
+                        sigma_g = SIGMA_G, sigma_c = SIGMA_C, alpha = ALPHA,
+                        sigma_g_ab = SIGMA_G_AB, sigma_c_ab = SIGMA_C_AB, alpha_ab = ALPHA_AB, selection = SELECTION)
+
+    print(f"saved {SF_FILE}: {N_PIX} pixels x {N_G} G bins x {N_C} G-RP bins; Gaia: {n.sum():.4g} sources, "
+          f"{k.sum():.4g} with XP and RV; A23: {n_ab.sum():.4g} giants, {k_ab.sum():.4g} with abundances")
+
+if __name__ == "__main__":
+    download_counts()
+    build_sf()

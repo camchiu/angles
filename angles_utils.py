@@ -19,6 +19,7 @@ import agama
 import itertools
 
 import plot_utils
+import sf_utils
 
 # action labels
 j_labels = [r'$\log \, J_r$', r'$\log \, J_z$', r'$J_{\phi}$']
@@ -280,30 +281,12 @@ def find_ext(l, b, dist, mhs, teffs, loggs, E = np.array([])):
 ######### SELECTION FUNCTION ########
 #####################################
 
-sf_nside = 16 # Npix = 12 * nside**2
-sf_order = hp.nside2order(sf_nside) # compute the healpixel order, which determines resolution; larger nside = larger order = higher resolution
-bp_start, bp_end, bp_step, offset = 6.0, 16.6, 0.01, 0.005  # match original BP_SF grid
-bp_arr = np.arange(bp_start, bp_end, bp_step) + offset
-
-BP_SF = np.load("data/BP05_SF.npy")
-def get_xp_sf(l, b, BP_obs, sf_nside = sf_nside, BP_lim = 16.5):
-    # get healpix index
-    c = SkyCoord(l = l * u.deg, b = b * u.deg, frame = 'galactic')
-    phi    = c.l.radian
-    theta  = np.radians(90. - c.b.deg)
-    hp_idx = hp.ang2pix(sf_nside, theta, phi)
-
-    # get bp index
-    # bp_idx = np.abs(bp_arr[None, :] - BP_obs[:, None]).argmin(axis=1)
-    bp_idx = np.rint((BP_obs - bp_start - offset) / bp_step).astype(int)
-
-    # selection function
-    sf = BP_SF[hp_idx, bp_idx]
-
-    # cut out bounds
-    sf[(BP_obs < 6) | (BP_obs > BP_lim)] = 0
-
-    return sf
+# Selection probability as a function of (G, G - RP, sky position), built by 3-format-selection-function.py:
+# P(has XP spectrum and RV) x P(has AspGap [M/H] and [alpha/M]). The BP < 16.5 and other sample cuts are applied
+# deterministically in gaia_sf.
+XP_RV_SF = sf_utils.load_sf("data/selection_function/xp_rv_sf.npz")
+def get_xp_sf(l, b, G_obs, RP_obs, ipix = None):
+    return sf_utils.sf_lookup(XP_RV_SF, l, b, G_obs, G_obs - RP_obs, ipix = ipix)
 
 # parallax / error from G_obs (via https://gea.esac.esa.int/archive/documentation/GEDR3/Data_processing/chap_simulated/sec_cu2GOG/ssec_cu2errmod.html)
 def G_to_plxerr(G):
@@ -371,7 +354,9 @@ def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([])):
     # get selection function
     sf1, sf2 = np.zeros(len(l)), np.zeros(len(l))
     sf1[pre_sf] = gaia_sf(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf])        
-    sf2[pre_sf & (sf1 > 0)] = get_xp_sf(l[pre_sf & (sf1 > 0)], b[pre_sf & (sf1 > 0)], BP_obs[pre_sf & (sf1 > 0)])
+    sel = pre_sf & (sf1 > 0)
+    ipix = X_EEP_weight[sel, 6].astype(int) if X_EEP_weight.shape[1] > 6 else None # column 6 from get_pos_eep
+    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix)
 
     # problematic stars
     if np.mean(mh) <= -1:
@@ -391,7 +376,10 @@ def get_pos_eep(ls, bs, dists, circ, eeps, iso):
     eep_weight = iso["weight"][np.isin(iso["EEP"], eeps)] # iso[iso["EEP"].isin(eeps)]["weight"].values
     weight_tile = np.tile(eep_weight, (len(X), 1)).reshape(-1, 1)
 
-    out = np.hstack((X_tile, EEP_tile, weight_tile))
+    # selection-function healpixel, computed once per position rather than once per (position, EEP)
+    ipix_tile = np.repeat(sf_utils.sf_pixels(XP_RV_SF, ls, bs), len(eeps)).reshape(-1, 1)
+
+    out = np.hstack((X_tile, EEP_tile, weight_tile, ipix_tile))
 
     return out
 
