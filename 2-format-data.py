@@ -10,14 +10,14 @@ import angles_utils
 from tqdm import tqdm
 
 # gaia dr3
-a23 = Table.read("data/table_2_catwise.fits-001").to_pandas()
+a23 = Table.read("data/gaia_data/table_2_catwise.fits-001").to_pandas()
 
 # add better distance data
-bj = Table.read("data/a23_tab2_catwise_bjdist.fits.gz").to_pandas()
+bj = Table.read("data/gaia_data/a23_tab2_catwise_bjdist.fits.gz").to_pandas()
 a23["distance_kpc"] = bj["r_med_geo"] / 1e3
 
 # add better metallicity data
-alpha = Table.read("data/a23_catwise_tab2_sourceid_aspgap.fits").to_pandas() 
+alpha = Table.read("data/gaia_data/a23_catwise_tab2_sourceid_aspgap.fits").to_pandas() 
 # source_id, moh_xp, e_moh_xp, aom_xp, e_aom_xp == [M/H], [alpha/M]
 
 a23["mh"]     = alpha["moh_xp"]
@@ -26,26 +26,11 @@ a23["mh_err"] = alpha["e_moh_xp"]
 a23["am"]     = alpha["aom_xp"]
 a23["am_err"] = alpha["e_aom_xp"]
 
-# convert to galactocentric rf
-coord = SkyCoord(ra = a23["ra"].values * u.deg, dec = a23["dec"].values * u.deg, 
-                 pm_ra_cosdec = a23["pmra"].values * u.mas / u.yr,
-                 pm_dec = a23["pmdec"].values * u.mas / u.yr,
-                 distance = a23["distance_kpc"].values * u.kpc,
-                 radial_velocity = a23['radial_velocity'].values * u.km / u.s)
-
-a23["x"] = coord.galactocentric.x.value
-a23["y"] = coord.galactocentric.y.value
-a23["z"] = coord.galactocentric.z.value
-
-a23["vx"] = coord.galactocentric.v_x.value
-a23["vy"] = coord.galactocentric.v_y.value
-a23["vz"] = coord.galactocentric.v_z.value
-
 # add better physical parameters from XP spectra
 table_id = pd.DataFrame(index = a23["source_id"])
 
 for ii in range(10):
-    filename = f"data/xpparams/xpparams_v2_zenodo_0{ii}.h5"
+    filename = f"data/gaia_data/xpparams/xpparams_v2_zenodo_0{ii}.h5"
     zhang_file = h5py.File(filename, 'r')
     source_id = zhang_file["gdr3_source_id"][()]
     quality_flags = zhang_file["quality_flags"][()] 
@@ -75,10 +60,10 @@ dist_combined = ((q_mask.values * table_concat["dist_zhang"].values) +     # zha
                  (~q_mask.values * table_concat["distance_kpc"].values))   # bj for others
 table_concat["d_kpc"] = dist_combined
 
-table_concat.to_parquet('data/combined_full_table.parquet', index = True)
+table_concat.to_parquet('data/gaia_data/combined_full_table.parquet', index = True)
 
 # take out globular cluster members
-gc_mems = np.load("data/gc_members.npy") # membership probability > 0.01 in Vasiliev+
+gc_mems = np.load("data/gaia_data/gc_members.npy") # membership probability > 0.01 in Vasiliev+
 in_gc   = np.isin(table_concat["source_id"], gc_mems) 
 
 # final cleaned, merged data
@@ -93,11 +78,26 @@ clean = ((~in_gc) &
 
 table = table_concat[clean]
 
+# convert to galactocentric rf
+coord = SkyCoord(ra = table["ra"].values * u.deg, dec = table["dec"].values * u.deg, 
+                 pm_ra_cosdec = table["pmra"].values * u.mas / u.yr,
+                 pm_dec = table["pmdec"].values * u.mas / u.yr,
+                 distance = table["d_kpc"].values * u.kpc,
+                 radial_velocity = table['radial_velocity'].values * u.km / u.s)
+
+table["x"] = coord.galactocentric.x.value
+table["y"] = coord.galactocentric.y.value
+table["z"] = coord.galactocentric.z.value
+
+table["vx"] = coord.galactocentric.v_x.value
+table["vy"] = coord.galactocentric.v_y.value
+table["vz"] = coord.galactocentric.v_z.value
+
 # set units (in Msun, kpc, km/s)
 units = agama.setUnits(length = 1, velocity = 1, mass = 1)
 
 # mw potential
-mwpot = agama.Potential('software/agama/data/PriceWhelan22.ini') ### components?
+mwpot = agama.Potential('software/agama/data/PriceWhelan22.ini')
 
 action_finder = agama.ActionFinder(mwpot) # transforms from position/velocity coordinates to actions/angles
 action_mapper = agama.ActionMapper(mwpot) # transforms from actions/angles to position/velocity coordinates
@@ -110,15 +110,11 @@ out = action_finder(point = cartesian_datastack, angles = True, frequencies = Fa
 
 Jdata, Tdata = out[0].copy(), out[1].copy() # action, angle
 
-Jdata[:, 0] = angles_utils.trans_action(Jdata[:, 0])
-Jdata[:, 1] = angles_utils.trans_action(Jdata[:, 1])
-
-table["log_Jr"], table["log_Jz"], table["Jphi"] = Jdata[:, 0], Jdata[:, 1], Jdata[:, 2]
-table["Tr"], table["Tz"], table["Tphi"]         = Tdata[:, 0], Tdata[:, 1], Tdata[:, 2]
+table["Jr"], table["Jz"], table["Jphi"] = Jdata[:, 0], Jdata[:, 1], Jdata[:, 2]
+table["Tr"], table["Tz"], table["Tphi"] = Tdata[:, 0], Tdata[:, 1], Tdata[:, 2]
 
 # add circularity
 table['circularity'] = angles_utils.get_circulairty(Jdata.T)
-table.to_parquet('data/clean_table.parquet', index = True)
 
 # mask problematic stars
 prob = ((table["mh"] < -1) & 
@@ -127,57 +123,52 @@ prob = ((table["mh"] < -1) &
 table = table[~prob]
 
 # alpha distribution
-fmin, fmax = -2.0, 0.5
-fehp = np.array([-3.0, -2.0, -1.0, -0.4, 0.0, 0.5])
-afep = np.array([0.20, 0.20, 0.15, 0.15, 0.08, 0.04])
-afeline = np.interp(table['mh'], fehp, afep)
-gap = 0.02
+# fmin, fmid, fmax = -2.0, -1.0, 0.5
+# fehp = np.array([-1.0, -0.4, 0.0, 0.5])
+# afep = np.array([0.15, 0.15, 0.08, 0.04])
+# afeline = np.interp(table['mh'], fehp, afep)
+# gap = 0.02
 
-hia = (table['mh'] > fmin) & (table['am'] >= afeline + gap) & (table['mh'] < fmax)
-loa = (table['mh'] > fmin) & (table['am'] <= afeline - gap) & (table['mh'] < fmax)
-mid = (table['mh'] > fmin) & (table['am'] < afeline + gap) & (table['am'] > afeline - gap) & (table['mh'] < fmax)
+# hia1 = (table['mh'] > fmid) & (table['am'] >= afeline + gap) & (table['mh'] < fmax)
+# mid_hia = (table['mh'] > fmin) & (table['mh'] < fmid)
+# loa  = (table['mh'] > fmid) & (table['am'] <= afeline - gap) & (table['mh'] < fmax)
+# mid_loa  = (table['mh'] > fmid) & (table['am'] < afeline + gap) & (table['am'] > afeline - gap) & (table['mh'] < fmax)
+
+# alpha distribution
+fmin, fmid, fmax = -2.0, -1.0, 0.5
+
+fehp_hia = np.array([-0.6, 0.125])
+afep_hia = np.array([0.28, 0.10])
+fehp_loa = np.array([-0.8, 0.07])
+afep_loa = np.array([0.21, 0.03])
+
+hia_line = np.interp(table['mh'], fehp_hia, afep_hia)
+loa_line = np.interp(table['mh'], fehp_loa, afep_loa)
+
+hia = (table['am'] > hia_line) & (table['mh'] >= fmid) & (table['mh'] < fmax)
+loa = (table['am'] < loa_line) & (table['mh'] >= fmid) & (table['mh'] < fmax)
+gap = ~hia & ~loa & (table['mh'] > fmin) & (table['mh'] < fmid)
+
+table["afe_label"] = ""
+table.loc[hia, "afe_label"] = "hia"
+table.loc[loa, "afe_label"] = "loa"
+table.loc[gap, "afe_label"] = "gap"
 
 # slice by metallicity
 nbin_mh = 25
 mh_binning = np.linspace(-2, 0.5, nbin_mh+1)
 mh_vals = np.array([(mh_binning[i] + mh_binning[i+1]) / 2 for i in range(len(mh_binning) - 1)])
 
-# Jdata = np.vstack([table["log_Jr"], table["log_Jz"], table["Jphi"]]).T
-# Tdata = np.vstack([table["Tr"], table["Tz"], table["Tphi"]]).T
+Jdata = np.vstack([table["Jr"], table["Jz"], table["Jphi"]]).T
+Tdata = np.vstack([table["Tr"], table["Tz"], table["Tphi"]]).T
 
-table["afe_num"] = table["afe_label"].map({"loa": 0, "hia": 1, "mid": 2})
+Jdata[:, 0] = np.sqrt(Jdata[:, 0])
+Jdata[:, 1] = np.sqrt(Jdata[:, 1])
+
+table["afe_num"] = table["afe_label"].map({"loa": 0, "hia": 1, "gap": 2})
 
 J_mh_aa_data = np.column_stack((Jdata, table["mh"].values, table["afe_num"].values))
-# T_mh_aa_data = np.column_stack((Tdata, table["mh"].values, table["afe_num"].values))
 
-np.save("data/cut_data/Jdata_25_gap/J_full", J_mh_aa_data)
-np.save("data/cut_data/Tdata_25_gap/T_full", Tdata)
-
-# def save_met_bin(Jdata, Tdata, table, mm, mh_binning, alpha = "hia"):
-#     if alpha == "hia":
-#         alpha_mask = (table['mh'] > fmin) & (table['am'] >= afeline + gap) & (table['mh'] < fmax)
-#     elif alpha == "loa":
-#         alpha_mask = (table['mh'] > fmin) & (table['am'] <= afeline - gap) & (table['mh'] < fmax)
-#     elif alpha == "mid":
-#         alpha_mask = (table['mh'] > fmin) & (table['am'] < afeline + gap) & (table['am'] > afeline - gap) & (table['mh'] < fmax)
-
-#     mh_lims = mh_binning[mm], mh_binning[mm+1]
-    
-#     mh_mask = ((table["mh"] >= mh_lims[0]) & 
-#                (table["mh"] < mh_lims[1]))
-    
-#     J_cut = Jdata[alpha_mask & mh_mask]
-#     T_cut = Tdata[alpha_mask & mh_mask]
-
-#     path = "data/cut_data/"
-#     Jfile = path + "Jdata_25_gap/J_" + alpha + f"_mh{mm}"
-#     Tfile = path + "Tdata_25_gap/T_" + alpha + f"_mh{mm}"
-#     np.save(Jfile, J_cut)
-#     np.save(Tfile, T_cut)
-
-#     return J_cut, T_cut
-
-# for ii in range(nbin_mh):
-#     __ = save_met_bin(Jdata, Tdata, table, ii, mh_binning, alpha = "hia")
-#     __ = save_met_bin(Jdata, Tdata, table, ii, mh_binning, alpha = "loa")
-#     __ = save_met_bin(Jdata, Tdata, table, ii, mh_binning, alpha = "mid")
+np.save("data/data_25_gap_combined_dist/J_full", J_mh_aa_data)
+np.save("data/data_25_gap_combined_dist/T_full", Tdata)
+table.to_parquet('data/gaia_data/clean_table.parquet', index = True)
