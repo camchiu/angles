@@ -1,19 +1,14 @@
 # import statements
 import numpy as np
-import pandas as pd
-from astropy.coordinates import SkyCoord
-import astropy.units as u
-from astropy.table import Table
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 import scipy
-from scipy.interpolate import RegularGridInterpolator
 import warnings
 from astropy.units import UnitsWarning
 warnings.simplefilter('ignore', category = UnitsWarning)
 
 # action labels
-j_labels = [r'$\log \, J_r$', r'$\log \, J_z$', r'$J_{\phi}$']
+j_labels = [r'$\sqrt{J_r}$', r'$\sqrt{J_z}$', r'$J_{\phi}$']
 
 # angle labels
 t_labels = [r"$\theta_r$", r"$\theta_z$", r"$\theta_{\phi}$"]
@@ -24,10 +19,10 @@ t_labels = [r"$\theta_r$", r"$\theta_z$", r"$\theta_{\phi}$"]
 
 # transform Jr, Jz
 def trans_action(action):
-    return np.log10(action)
+    return np.sqrt(action) # np.log10(action)
 
 def inv_trans_action(action):
-    return 10 ** action
+    return action ** 2 # 10 ** action
 
 #####################################
 ############### PLOTS ###############
@@ -144,8 +139,8 @@ def plot_three(hist, binning, d_type = "J", title = "", **kwargs):
 
             if ii < 2:
                 axes[ii].set_xticks(np.arange(-4000, 4000, 2000), minor = False)
-            else:
-                axes[ii].set_xticks(np.arange(0, 5, 1), minor = False)
+            # else:
+            #     axes[ii].set_xticks(np.arange(0, 5, 1), minor = False)
 
         elif (d_type == "T") | (d_type == "T_med"):
             axes[ii].set_xlabel(t_labels[plot_axes[ii][0]], size = 18, color = 'black')
