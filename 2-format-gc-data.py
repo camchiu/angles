@@ -2,8 +2,9 @@
 import os
 import pandas as pd
 import astropy
+import numpy as np
 
-gc_path = "data/clusters/catalogues"
+gc_path = "data/gaia_data/clusters/catalogues"
 gc_files = os.listdir(gc_path)
 
 for ii in range(len(gc_files)):
@@ -20,14 +21,15 @@ for ii in range(len(gc_files)):
         merged_gcs = pd.concat([merged_gcs, gc])
 
 # globular cluster data (Vasiliev)
-merged_gcs.to_csv("data/gc_members.csv") 
+gc_ids = np.array(merged_gcs.index.to_list())
+np.save("data/gaia_data/gc_members.npy", gc_ids)
 
 # open combined data
-table = pd.read_parquet("data/combined_full_table.parquet")
+table = pd.read_parquet("data/gaia_data/combined_full_table.parquet")
 
 # merge
 merged_gcs.set_index('source_id', inplace = True)
 table.set_index('source_id', inplace = True)
 
 merge = table.merge(merged_gcs, left_index = True, right_index = True, how = 'inner')
-merge.to_csv("data/combined_gcs.csv")
+merge.to_csv("data/gaia_data/combined_gcs.csv")

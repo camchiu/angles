@@ -32,60 +32,72 @@ t_labels = [r"$\theta_r$", r"$\theta_z$", r"$\theta_{\phi}$"]
 
 # transform Jr, Jz
 def trans_action(action):
-    return np.log10(action)
+    return np.sqrt(action) # np.log10(action)
 
 def inv_trans_action(action):
-    return 10 ** action
+    return action ** 2 # 10 ** action
 
 #####################################
 ############### DATA ################
 #####################################
 
-J_data = np.load("data/cut_data/Jdata_25_gap_combined_dist/J_full.npy")
-T_data = np.load("data/cut_data/Tdata_25_gap_combined_dist/T_full.npy")
+J_data = np.load("data/data_25_gap_combined_dist/J_full.npy")
+T_data = np.load("data/data_25_gap_combined_dist/T_full.npy")
 
-def get_data(J_bin, mh_bin, alpha, J_binning, Jlims, J_vals, mh_binning, tbin = 30, plot_cut = 1, plot_angle = 1):
-    """
-    Gives all data within angle, metallicity pixel.
-    Parameters
-    ----------
-        J_bin (list, length 3) : specifies Jr, Jz, Jphi bins
-        mh_bin (int)           : specifies metallicity bin
-        J_data                 : action data
-        T_data                 : angle data
-        table                  : Gaia stellar parameters
-        J_binning              : specifies binning for Jr, Jz, Jphi
-        Jlims                  : specifies limits for action binning
-        mh_binning             : specifies binning for metallicity
-    Returns
-    -------
-        J_cut, T_cut, table_cut : cut action, angle, and parameters table for specified action/metallicity binning
-    """
-    # action pixel
-    ii, jj, kk = J_bin[0], J_bin[1], J_bin[2]
+T_sorted = None
+bin_starts = None
+counts5d = None
+_IDX_SHAPE = None
 
-    Jr_lims    = J_binning[0][ii], J_binning[0][ii+1]
-    Jz_lims    = J_binning[1][jj], J_binning[1][jj+1]
-    Jphi_lims  = J_binning[2][kk], J_binning[2][kk+1]
-    mh_lims    = mh_binning[mh_bin], mh_binning[mh_bin+1]
-    afe_lims   = {"loa": 0, "hia": 1, "mid": 2}[alpha]
+def index_data(J_binning, mh_binning, nbin_J, nbin_mh):
+    global T_sorted, bin_starts, counts5d, _IDX_SHAPE
 
-    J_mask = ((J_data[:, 0] >= Jr_lims[0]) & 
-              (J_data[:, 0] < Jr_lims[1]) & 
-              (J_data[:, 1] >= Jz_lims[0]) & 
-              (J_data[:, 1] < Jz_lims[1]) & 
-              (J_data[:, 2] >= Jphi_lims[0]) & 
-              (J_data[:, 2] < Jphi_lims[1]))
-    mh_mask = ((J_data[:, 3] >= mh_lims[0]) & 
-               (J_data[:, 3] < mh_lims[1]))
-    aa_mask = (J_data[:, 4] == afe_lims)
-    
-    # 3d histogram of angles
-    T_cut = T_data[J_mask & mh_mask & aa_mask, :]
-    T_hist, T_binning = np.histogramdd(T_cut, bins = tbin, range = [[0, 2 * np.pi], [0, 2 * np.pi], [0, 2 * np.pi]])
+    iJr = np.digitize(J_data[:, 0], J_binning[0]) - 1
+    iJz = np.digitize(J_data[:, 1], J_binning[1]) - 1
+    iJp = np.digitize(J_data[:, 2], J_binning[2]) - 1
+    imh = np.digitize(J_data[:, 3], mh_binning)  - 1
+    iaa = J_data[:, 4].astype(np.int64)
+
+    inb = ((iJr >= 0) & (iJr < nbin_J[0]) & (iJz >= 0) & (iJz < nbin_J[1]) &
+           (iJp >= 0) & (iJp < nbin_J[2]) & (imh >= 0) & (imh < nbin_mh) &
+           (iaa >= 0) & (iaa <= 2))
+
+    _IDX_SHAPE = (nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3)
+    nbin_total = int(np.prod(_IDX_SHAPE))
+    key = (((iJr[inb] * nbin_J[1] + iJz[inb]) * nbin_J[2] + iJp[inb])
+           * nbin_mh + imh[inb]) * 3 + iaa[inb]
+
+    order      = np.argsort(key, kind = "stable")
+    T_sorted   = np.ascontiguousarray(T_data[inb][order])
+    bin_starts = np.searchsorted(key[order], np.arange(nbin_total + 1))
+    counts5d   = np.bincount(key, minlength = nbin_total).reshape(_IDX_SHAPE)
+
+def get_data_fast(ii, jj, kk, mm, alpha, J_vals, J_binning, mh_binning, Jlims, tbin = 30, plot_cut = 1, plot_angle = 1):
+    n0, n1, n2, n3, _ = _IDX_SHAPE
+    aa = {"loa": 0, "hia": 1, "gap": 2}[alpha]
+
+    k = (((ii * n1 + jj) * n2 + kk) * n3 + mm) * 3 + aa
+    T_cut = T_sorted[bin_starts[k]:bin_starts[k + 1]]
+    T_hist, T_binning = np.histogramdd(T_cut, bins = tbin, range = [[0, 2 * np.pi]] * 3)
 
     # plots
     if plot_cut:
+        # action pixel
+        Jr_lims    = J_binning[0][ii], J_binning[0][ii+1]
+        Jz_lims    = J_binning[1][jj], J_binning[1][jj+1]
+        Jphi_lims  = J_binning[2][kk], J_binning[2][kk+1]
+        mh_lims    = mh_binning[mm], mh_binning[mm+1]
+
+        J_mask = ((J_data[:, 0] >= Jr_lims[0]) & 
+                    (J_data[:, 0] < Jr_lims[1]) & 
+                    (J_data[:, 1] >= Jz_lims[0]) & 
+                    (J_data[:, 1] < Jz_lims[1]) & 
+                    (J_data[:, 2] >= Jphi_lims[0]) & 
+                    (J_data[:, 2] < Jphi_lims[1]))
+        mh_mask = ((J_data[:, 3] >= mh_lims[0]) & 
+                    (J_data[:, 3] < mh_lims[1]))
+        aa_mask = (J_data[:, 4] == aa)
+            
         J_cut = J_data[J_mask & mh_mask & aa_mask, :3]
         J_cut_hist, J_cut_binning = np.histogramdd(J_cut, bins = 500, range = Jlims)
         fig_cut, axes_cut = plot_utils.plot_three(J_cut_hist, J_cut_binning, d_type = "J", title = "", vmin = 0)
@@ -93,7 +105,7 @@ def get_data(J_bin, mh_bin, alpha, J_binning, Jlims, J_vals, mh_binning, tbin = 
     if plot_angle:
         med_action = [inv_trans_action(J_vals[0][ii]), inv_trans_action(J_vals[1][jj]), J_vals[2][kk]]
         action = [int(np.round(aa, 0)) for aa in med_action]
-        a_lab = 0.2 if alpha == "hia" else 0
+        a_lab = 0.2 if aa == "hia" else 0
         fig_title = f"J = {action}, {mh_lims[0]} < [M/H] < {mh_lims[1]}, " + r"[$\alpha$/Fe] = " + f"{a_lab}" + f"\nN = {len(T_cut)}"
         fig_angle, axes_angle = plot_utils.plot_three(T_hist, T_binning, d_type = "T", title = fig_title, vmin = 0)
         
@@ -110,9 +122,9 @@ def get_isoparams(mm, mh_vals, alpha, which_age = "mid"):
     mh = mh_vals[mm]
 
     # get coeffs for alpha
-    if alpha == "hia":
+    if (alpha == "hia"):
         all_coeffs = np.load(path_hia)
-    else: # if gap, make low alpha
+    elif (alpha == "loa") or (alpha == "gap"): # if gap, make low-alpha
         all_coeffs = np.load(path_loa)
 
     # get coeffs for percentile
@@ -124,36 +136,45 @@ def get_isoparams(mm, mh_vals, alpha, which_age = "mid"):
         age_coeffs = all_coeffs[2]
 
     # infer age
-    if alpha == "hia":
+    if (alpha == "hia"):
         pred_age = age_coeffs[0]*mh + age_coeffs[1]
     else:
         pred_age = age_coeffs[0]*mh**2 + age_coeffs[1]*mh + age_coeffs[2]
+
+    if (mh < -1) & (which_age == "mid"):
+        pred_age = 13
+    elif (mh < -1) & (which_age == "upper"):
+        pred_age = 14
+    elif (mh < -1) & (which_age == "lower"):
+        pred_age = 12
 
     pred_log10age = np.log10(pred_age * 1e9)
 
     return mh, pred_log10age
 
-def get_iso(log_age, feh, plot = 1, p2 = "G"):
-    # log10(age) from 5.0 to 10.3 in 0.05 dex steps
-    # feh from -2 to 0.5 in 0.1 dex
+nbin_mh = 25
+mh_binning = np.linspace(-2, 0.5, nbin_mh+1)
+mh_binning = np.round(mh_binning, 2)
+mh_vals =  np.array([(mh_binning[i] + mh_binning[i+1]) / 2 for i in range(len(mh_binning) - 1)])
 
-    # get file based on metallicity
-    feh = np.round(feh / 0.1) * 0.1
-    feh_sign = "p" if feh >= 0 else "m"
-    feh_text = feh_sign + "{:.2f}".format(abs(feh))
-    isochrone = pd.read_csv("data/isochrones/combined_mist/MIST_v1.2_feh_" + feh_text + "_afe_p0.0_vvcrit0.4.csv", index_col = 0)
+def feh_str(feh):
+    sign = "m" if feh < 0 else "p"
+    return f"{sign}{int(round(abs(feh) * 100)):03d}"
 
-    # get isochrone based on age
-    chunk_points = (isochrone["EEP"].diff() <= 0).cumsum()
-    chunks = [group.reset_index(drop = True) for _, group in isochrone.groupby(chunk_points)]
+def get_iso(log_age, feh, alpha, plot = 1, p2 = "G"):
+    feh_snap = float(mh_vals[np.argmin(np.abs(mh_vals - feh))])
+    afe = "p2" if alpha == "hia" else "p0"
+    isochrone = pd.read_csv(f"data/isochrones/combined_mist/feh_{feh_str(feh_snap)}_afe_{afe}.csv")
 
-    age_index = (log_age - 9.0) / 0.05
-    isochrone = chunks[int(age_index)]
-    
+    ages = np.sort(isochrone["log10_isochrone_age_yr"].unique())
+    idx = int(round((log_age - 9.0) / 0.05))
+    idx = min(max(idx, 0), len(ages) - 1)
+    isochrone = isochrone[isochrone["log10_isochrone_age_yr"] == ages[idx]]
+    isochrone = isochrone.sort_values("EEP").reset_index(drop = True)
+
     # plot
     if plot:
-        __ = plot_utils.plot_iso(isochrone, log_age, feh, p2)
-    isochrone = isochrone[isochrone["EEP"] <= 808]
+        __ = plot_utils.plot_iso(isochrone, log_age, feh_snap, p2)
 
     return isochrone
 
@@ -171,22 +192,19 @@ bayestar_query = None
 edenhofer_query = None
 decaps_query = None
 
-def init_dust_parent():
+def init_dust():
     global bayestar_query
     global edenhofer_query
+    global decaps_query
 
     if bayestar_query is None:
         bayestar_query = BayestarQuery()
 
     if edenhofer_query is None:
-        edenhofer_query = Edenhofer2023Query(integrated=True)
-
-
-def init_dust_worker():
-    global decaps_query
+        edenhofer_query = Edenhofer2023Query(integrated = True)
 
     if decaps_query is None:
-        decaps_query = DECaPSQueryLite(mean_only=True)
+        decaps_query = DECaPSQueryLite(mean_only = True)
 
 # bayestar_query = BayestarQuery() # BayestarWebQuery(version = 'bayestar2019')
 # edenhofer_query = Edenhofer2023Query(integrated = True)
@@ -428,18 +446,6 @@ def init_agama():
 
     Lzcircs = L[:,2]
 
-# mwpot = agama.Potential('data/PriceWhelan22.ini')
-# action_mapper = agama.ActionMapper(mwpot, tol = 1e-1) # transforms from actions/angles to position/velocity coordinates
-
-# define Etot-Lz relation for circular orbits
-# xs = np.logspace(-1, 2.5, 100)
-# coords = np.vstack((xs, np.repeat(0, len(xs)), np.repeat(0, len(xs)))).T
-# vcircs = np.array([vcirc_at_position(mwpot, coords[i]) for i in range(len(coords))])
-# vels = np.vstack((np.repeat(0, len(xs)), -vcircs, np.repeat(0, len(xs)))).T
-# Ecircs = mwpot.potential(coords) + 0.5 * np.sum(vels**2, axis = 1)
-# L = np.cross(coords, vels)
-# Lzcircs = L[:, 2]
-
 def get_circularity(J):
 
     # choose arbitrary angles (energy does not depend on them)
@@ -464,92 +470,169 @@ def get_circularity(J):
 
     return circularity
 
-def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel = 30, n_dim = 3):
-    # randomly chosen angles inside each bin
+# def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel = 30, n_dim = 3):
+#     # randomly chosen angles inside each bin
+#     Delta = 2 * np.pi / n_pixel
+#     bin_idx = np.indices((n_pixel,) * n_dim).reshape(n_dim, -1).T
+#     offset = np.random.uniform(0, Delta, size = bin_idx.shape)
+#     ang = bin_idx * Delta + offset
+#     perm = np.random.permutation(ang.shape[0])
+#     ang = ang[perm]
+
+#     if J_patch == 1:
+#         action = [inv_trans_action(action_trans[0]),
+#                   inv_trans_action(action_trans[1]), 
+#                   action_trans[2]]
+#         act = np.broadcast_to(action, (len(ang), n_dim))
+    
+#     else:
+#         Jr_lims    = inv_trans_action(J_binning[0][J_bin[0]]), inv_trans_action(J_binning[0][J_bin[0]+1])
+#         Jz_lims    = inv_trans_action(J_binning[1][J_bin[1]]), inv_trans_action(J_binning[1][J_bin[1]+1])
+#         Jphi_lims  = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
+
+#         Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
+#         Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
+#         Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
+
+#         act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
+#         act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
+#         act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
+
+#         act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
+    
+#     act_ang = np.hstack((act, ang))
+
+#     # torus mapping from J, theta --> x, v
+#     xv_out = action_mapper(point = act_ang, frequencies = False)
+
+#     # retry with good action values if NaN values or weird Y=0 line
+#     nan_zeros = np.isnan(xv_out).any(axis = 1) | (xv_out[:, 1] == 0)
+
+#     if (np.sum(nan_zeros) > 0) & (J_patch > 1):
+#         bad_Jr = np.unique(act_ang[nan_zeros, 0])
+#         bad_Jz = np.unique(act_ang[nan_zeros, 1])
+#         bad_Jp = np.unique(act_ang[nan_zeros, 2])
+        
+#         Jr_good = np.array(list(itertools.islice(itertools.cycle(Jr_vals[~np.isin(Jr_vals, bad_Jr)]), n_pixel**n_dim)))
+#         Jz_good = np.array(list(itertools.islice(itertools.cycle(Jz_vals[~np.isin(Jz_vals, bad_Jz)]), n_pixel**n_dim)))
+#         Jp_good = np.array(list(itertools.islice(itertools.cycle(Jp_vals[~np.isin(Jp_vals, bad_Jp)]), n_pixel**n_dim)))
+
+#         if (len(Jr_good) == 0) or (len(Jz_good) == 0) or (len(Jp_good) == 0):
+#             Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
+#             Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
+#             Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
+
+#             act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
+#             act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
+#             act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
+
+#             act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
+#             ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
+#             act_ang = np.hstack((act, ang))
+#             xv_out = action_mapper(point = act_ang, frequencies = False)
+        
+#         else:
+#             act = np.hstack((Jr_good.reshape(-1, 1), Jz_good.reshape(-1, 1), Jp_good.reshape(-1, 1)))
+#             ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
+        
+#             act_ang = np.hstack((act, ang))
+#             xv_out = action_mapper(point = act_ang, frequencies = False)
+
+#     # return 0 if still NaN/Y==0 values
+#     if (np.isnan(xv_out).any(axis=1) | (xv_out[:, 1] == 0)).any():
+#         return [0], [0], np.full(n_pixel**3, np.nan), [0]
+
+#     # circularity
+#     act = np.array(act)
+#     circularity = get_circularity(act.T)
+#     xv_out = np.hstack((xv_out, circularity.reshape(-1, 1)))
+
+#     # get galactocentric coords
+#     x, y, z    = xv_out[:, 0], xv_out[:, 1], xv_out[:, 2]
+#     vx, vy, vz = xv_out[:, 3], xv_out[:, 4], xv_out[:, 5]
+
+#     # convert to galactic coords (l, b, dist)
+#     kms = u.km / u.s
+#     coord = SkyCoord(x = x * u.kpc, y = y * u.kpc, z = z * u.kpc, 
+#                      v_x = vx * kms, v_y = vy * kms, v_z = vz * kms, frame = "galactocentric")
+#     l, b, dist_kpc = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc
+
+#     E = query_dust(l, b, dist_kpc)
+
+#     return coord, act_ang, xv_out, E
+
+def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50):
+    n_total = n_pixel ** n_dim
     Delta = 2 * np.pi / n_pixel
     bin_idx = np.indices((n_pixel,) * n_dim).reshape(n_dim, -1).T
-    offset = np.random.uniform(0, Delta, size = bin_idx.shape)
-    ang = bin_idx * Delta + offset
-    perm = np.random.permutation(ang.shape[0])
-    ang = ang[perm]
+
+    def sample_angles_stratified():
+        offset = np.random.uniform(0, Delta, size=bin_idx.shape)
+        return bin_idx * Delta + offset
 
     if J_patch == 1:
-        action = [inv_trans_action(action_trans[0]),
-                  inv_trans_action(action_trans[1]), 
-                  action_trans[2]]
-        act = np.broadcast_to(action, (len(ang), n_dim))
-    
+        action = np.array([inv_trans_action(action_trans[0]),
+                            inv_trans_action(action_trans[1]),
+                            action_trans[2]])
+        J_tuples = action.reshape(1, n_dim)
+
+        test_ang = np.random.uniform(0, 2 * np.pi, size=(1, n_dim))
+        test_xv = action_mapper(point=np.hstack((J_tuples, test_ang)), frequencies=False)
+        if np.isnan(test_xv).any() or test_xv[0, 1] == 0:
+            return [0], [0], np.full(n_total, np.nan), [0]
+
+        act = np.broadcast_to(J_tuples, (n_total, n_dim))
+
     else:
-        Jr_lims    = inv_trans_action(J_binning[0][J_bin[0]]), inv_trans_action(J_binning[0][J_bin[0]+1])
-        Jz_lims    = inv_trans_action(J_binning[1][J_bin[1]]), inv_trans_action(J_binning[1][J_bin[1]+1])
-        Jphi_lims  = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
+        Jr_lims   = inv_trans_action(J_binning[0][J_bin[0]]), inv_trans_action(J_binning[0][J_bin[0]+1])
+        Jz_lims   = inv_trans_action(J_binning[1][J_bin[1]]), inv_trans_action(J_binning[1][J_bin[1]+1])
+        Jphi_lims = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
 
-        Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
-        Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
-        Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
+        def draw_tuples(n):
+            Jr = np.random.uniform(Jr_lims[0], Jr_lims[1], size=n)
+            Jz = np.random.uniform(Jz_lims[0], Jz_lims[1], size=n)
+            Jp = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size=n)
+            return np.column_stack((Jr, Jz, Jp))
 
-        act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
-        act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
-        act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
+        J_tuples = draw_tuples(J_patch)
+        confirmed_good = np.empty((0, n_dim))
 
-        act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
-    
+        for _ in range(max_retries):
+            test_ang = np.random.uniform(0, 2 * np.pi, size=(len(J_tuples), n_dim))
+            test_xv = action_mapper(point=np.hstack((J_tuples, test_ang)), frequencies=False)
+            bad = np.isnan(test_xv).any(axis=1) | (test_xv[:, 1] == 0)
+
+            confirmed_good = np.vstack((confirmed_good, J_tuples[~bad]))
+
+            if not bad.any():
+                break
+            J_tuples = draw_tuples(bad.sum())
+        # (no `else: return fail` here anymore — fall through to use whatever we found)
+
+        if len(confirmed_good) == 0:
+            # never found even one good tuple across all retries -> truly give up
+            return [0], [0], np.full(n_total, np.nan), [0]
+
+        # tile whatever good tuples we have (could be fewer than J_patch) to fill the grid
+        act = confirmed_good[np.arange(n_total) % len(confirmed_good)]
+
+    # bin-stratified angles, shuffled to break bin<->row-order correlation
+    ang = sample_angles_stratified()
+    perm = np.random.permutation(n_total)
+    ang = ang[perm]
+
     act_ang = np.hstack((act, ang))
+    xv_out = action_mapper(point=act_ang, frequencies=False)
 
-    # torus mapping from J, theta --> x, v
-    xv_out = action_mapper(point = act_ang, frequencies = False)
-
-    # retry with good action values if NaN values or weird Y=0 line
-    nan_zeros = np.isnan(xv_out).any(axis = 1) | (xv_out[:, 1] == 0)
-
-    if (np.sum(nan_zeros) > 0) & (J_patch > 1):
-        bad_Jr = np.unique(act_ang[nan_zeros, 0])
-        bad_Jz = np.unique(act_ang[nan_zeros, 1])
-        bad_Jp = np.unique(act_ang[nan_zeros, 2])
-        
-        Jr_good = np.array(list(itertools.islice(itertools.cycle(Jr_vals[~np.isin(Jr_vals, bad_Jr)]), n_pixel**n_dim)))
-        Jz_good = np.array(list(itertools.islice(itertools.cycle(Jz_vals[~np.isin(Jz_vals, bad_Jz)]), n_pixel**n_dim)))
-        Jp_good = np.array(list(itertools.islice(itertools.cycle(Jp_vals[~np.isin(Jp_vals, bad_Jp)]), n_pixel**n_dim)))
-
-        if (len(Jr_good) == 0) or (len(Jz_good) == 0) or (len(Jp_good) == 0):
-            Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
-            Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
-            Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
-
-            act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
-            act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
-            act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
-
-            act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
-            ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
-            act_ang = np.hstack((act, ang))
-            xv_out = action_mapper(point = act_ang, frequencies = False)
-        
-        else:
-            act = np.hstack((Jr_good.reshape(-1, 1), Jz_good.reshape(-1, 1), Jp_good.reshape(-1, 1)))
-            ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
-        
-            act_ang = np.hstack((act, ang))
-            xv_out = action_mapper(point = act_ang, frequencies = False)
-
-    # return 0 if still NaN values
-    if np.any(np.isnan(xv_out)):
-        return [0], [0], np.full(n_pixel**3, np.nan), [0]
-
-    # circularity
-    act = np.array(act)
     circularity = get_circularity(act.T)
-    circularity_broadcasted = np.repeat(circularity, n_pixel**n_dim // J_patch)
     xv_out = np.hstack((xv_out, circularity.reshape(-1, 1)))
-    
-    # get galactocentric coords
+
     x, y, z    = xv_out[:, 0], xv_out[:, 1], xv_out[:, 2]
     vx, vy, vz = xv_out[:, 3], xv_out[:, 4], xv_out[:, 5]
 
-    # convert to galactic coords (l, b, dist)
     kms = u.km / u.s
-    coord = SkyCoord(x = x * u.kpc, y = y * u.kpc, z = z * u.kpc, 
-                     v_x = vx * kms, v_y = vy * kms, v_z = vz * kms, frame = "galactocentric")
+    coord = SkyCoord(x=x * u.kpc, y=y * u.kpc, z=z * u.kpc,
+                      v_x=vx * kms, v_y=vy * kms, v_z=vz * kms, frame="galactocentric")
     l, b, dist_kpc = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc
 
     E = query_dust(l, b, dist_kpc)
@@ -563,13 +646,13 @@ def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30,
     # create array for position, eep
     ang = act_ang[:, 3:]
     l, b, dist_kpc, circ = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc, xv_out[:, 6]
-    eeps = isochrone["EEP"] # .values
+    eeps = isochrone["EEP"]
 
     # apply selection function
     sf_grid_sum = np.zeros(n_pixel**3, dtype=np.float64)
     X_EEP_weight = get_pos_eep(l, b, dist_kpc, circ, eeps, isochrone)
     sf = selection_function(X_EEP_weight, isochrone, E = np.repeat(E, len(eeps), axis = 0)) 
-    sf_grid = sf.reshape((n_pixel**3, len(eeps)))
+    # sf_grid = sf.reshape((n_pixel**3, len(eeps)))
     sf_weighted = sf * X_EEP_weight[:, 5]
     sf_grid_weighted = sf_weighted.reshape((n_pixel**3, len(eeps)))
     sf_grid_sum = np.nansum(sf_grid_weighted, axis = 1)  # sum across eeps for each point in orbit (theta)
@@ -602,15 +685,19 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
 
     # check if model or grid has all zeros
     if (np.nansum(model) == 0) | (np.nansum(data) == 0):
-        return 0, [0, 0], 0
+        return 0, [0, 0], [0, 0], 0
 
     # ratio for Poisson likelihood
     bestnorm = np.sum(data) / np.sum(model)
 
     # find mass of pixel
     nstar2mstar_living = np.median(isochrone["nstarmstar_living"])
-    Jpixel_mass = bestnorm * nstar2mstar_living
-    Jpixel_mass_err = Jpixel_mass / np.sqrt(np.sum(data))
+    nstar2mstar_remnant = np.median(isochrone["nstarmstar_remnant"])
+    Jpixel_living = bestnorm * nstar2mstar_living
+    Jpixel_living_err = Jpixel_living / np.sqrt(np.sum(data))
+
+    Jpixel_remnant = bestnorm * nstar2mstar_remnant
+    Jpixel_remnant_err = Jpixel_remnant / np.sqrt(np.sum(data))
 
     # plot
     if plot:
@@ -622,11 +709,11 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
         good_sfgrid = model_grid * (model_grid != 0)
         __, __, vmaxes = plot_utils.plotT_3dhist(good_Thist, title = r"Data: $N_{\rm obs}" + par + f", N = {int(np.sum(data))}", tbin = tbin, perc = 98)
         __, __, __ = plot_utils.plotT_3dhist(bestnorm * good_sfgrid, title = r"Model: $N_J \cdot N_{\rm pred}" + par + ", where $N_J$ = {:.2E}".format(bestnorm) + 
-             r" and $M_J =$ {:.2E} $M_\odot$".format(Jpixel_mass), tbin = tbin, input_vmax = vmaxes)
+             r" and $M_J =$ {:.2E} $M_\odot$".format(nstar2mstar_living), tbin = tbin, input_vmax = vmaxes)
         
         resids = (good_Thist - bestnorm * good_sfgrid) / np.sqrt(bestnorm * good_sfgrid)
         plot_utils.plotT_3dhist(resids, tbin = tbin,
                      title = r"Normalized Residuals: $N_{\rm obs}" + par + r"$ - N_J \cdot N_{\rm pred}" + par, # + "\nSkew = {:.2f}, Poisson deviance = {}".format(skew, int(poisson_deviance)), 
                      equal_lims = True, perc = 97, cmap = "RdBu")
 
-    return bestnorm, [Jpixel_mass, Jpixel_mass_err], int(np.sum(data))
+    return bestnorm, [Jpixel_living, Jpixel_living_err], [Jpixel_remnant, Jpixel_remnant_err], int(np.sum(data))
