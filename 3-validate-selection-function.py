@@ -2,7 +2,7 @@
 #
 # Both factors are built from one random half of their counts and tested on the other half, so the tests are
 # out-of-sample (Gaia halves: MOD(random_index, 2); A23 table halves: seeded random split):
-#   1. smoothing choice: held-out binomial log-likelihood over a grid of (sigma_g, sigma_c, alpha), per factor,
+#   1. smoothing choice: held-out binomial log-likelihood over a grid of settings per factor (GRIDS),
 #      among settings whose held-out pulls show no coherent per-pixel bias (std < 1.15 in every region) and, for
 #      the XP+RV factor, whose bias at a known sharp RVS cutoff (injection) is below 5%
 #   2. calibration: predicted vs observed selected fraction, per Galactic region, per factor
@@ -70,8 +70,19 @@ def loglike(sf, n, k, mask):
     ll = k * np.log(p) + (n - k) * np.log(1 - p)
     return ll[:, mask].sum()
 
-def smooth(n, k, choice, empty):
-    return fsf.smooth_sf(n, k, choice["sigma_g"], choice["sigma_c"], choice["alpha"], empty = empty)
+EMPTY_AB = None # global abundance completeness, set from the counts in __main__
+
+# smoothing grids searched per factor; axes are (panel, rows, columns) of the choice figure
+GRIDS = {"xprv": [("alpha", [1, 3, 10]), ("sigma_plateau", [0, 1, 2, 3]), ("sigma_tail", [0, 0.5, 1])],
+         "ab":   [("alpha", [1, 3, 10, 30, 100]), ("sigma_g", [0, 0.5, 1, 1.5, 2, 3, 4, 6]), ("sigma_c", [0, 0.5, 1, 2, 3])]}
+LABELS = {"alpha": r"$\alpha$", "sigma_plateau": r"$\sigma_{G}$ on the plateau [bins]", "sigma_tail": r"$\sigma_{G}$ after the monotone fit [bins]",
+          "sigma_g": r"$\sigma_G$ [bins of 0.1 mag]", "sigma_c": r"$\sigma_{G-RP}$ [bins of 0.1 mag]"}
+
+def smooth(n, k, choice, tag):
+    # build one factor with the given settings, exactly as 3-format-selection-function.py does
+    if tag == "xprv":
+        return fsf.xprv_factor(n, k, choice["sigma_plateau"], choice["sigma_tail"], choice["alpha"])
+    return fsf.smooth_sf(n, k, choice["sigma_g"], choice["sigma_c"], choice["alpha"], empty = EMPTY_AB)
 
 # ---------------------------------------------------------------- 1. smoothing choice by held-out likelihood
 LOW_S = (0.02, 0.3)    # where 1/S mass weights are large (shown in the calibration zoom)
@@ -94,58 +105,55 @@ def edge_bias(sf_rec, truth, n):
     m = DOMAIN[None] & (n > 0) & (truth > 0.05) & (truth < 0.5)
     return np.average((sf_rec / truth - 1)[m], weights = n[m])
 
-def choose_smoothing(n, k, tag, empty, check_edge):
+def choose_smoothing(n, k, tag, check_edge):
     # Maximise the two-fold held-out likelihood, among settings with no coherent per-pixel bias (held-out pull std
     # below PULL_TOL in every region) and, for the XP+RV factor (check_edge), bias below EDGE_BIAS_TOL at a known
     # sharp cutoff. Likelihood alone favours smoothing along G and strong sky shrinkage, which lower noise in
     # well-populated bins but blur the RVS magnitude cutoff and overpredict S just beyond it, where the mass
     # weights 1/S are largest. The abundance factor has no sharp edge.
-    sig_g = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
-    sig_c = [0, 0.5, 1, 2, 3]
-    alphas = [1, 3, 10, 30, 100]
+    (pa, va), (pr, vr), (pc, vc) = GRIDS[tag]
     n_test = n[:, :, DOMAIN].sum()
-    dll = np.zeros((len(alphas), len(sig_g), len(sig_c)))
-    bias = np.zeros_like(dll)
-    pstd = np.zeros_like(dll)
+    shape = (len(va), len(vr), len(vc))
+    dll, bias, pstd = np.zeros(shape), np.zeros(shape), np.zeros(shape)
     if check_edge:
         truth = sharp_edge_truth(n, k)
         k_inj = np.random.default_rng(4).binomial(n[0].astype(np.int64), truth).astype(np.float32)
-    for aa, alpha in enumerate(alphas):
-        for ii, sg in enumerate(sig_g):
-            for jj, sc in enumerate(sig_c):
+    for aa, a in enumerate(va):
+        for ii, r in enumerate(vr):
+            for jj, c in enumerate(vc):
+                choice = {pa: a, pr: r, pc: c}
                 for train in (0, 1): # two-fold: fit on one half, score on the other
-                    sf = fsf.smooth_sf(n[train], k[train], sg, sc, alpha, empty = empty)
-                    dll[aa, ii, jj] += loglike(sf, n[1 - train], k[1 - train], DOMAIN)
-                pstd[aa, ii, jj] = max_region_pull_std(pull_values(n, k, dict(sigma_g = sg, sigma_c = sc, alpha = alpha), empty))
+                    dll[aa, ii, jj] += loglike(smooth(n[train], k[train], choice, tag), n[1 - train], k[1 - train], DOMAIN)
+                pstd[aa, ii, jj] = max_region_pull_std(pull_values(n, k, choice, tag))
                 if check_edge:
-                    bias[aa, ii, jj] = edge_bias(fsf.smooth_sf(n[0], k_inj, sg, sc, alpha, empty = empty), truth, n[0])
-        print(f"[{tag}] alpha = {alpha} done", flush = True)
+                    bias[aa, ii, jj] = edge_bias(smooth(n[0], k_inj, choice, tag), truth, n[0])
+        print(f"[{tag}] {pa} = {a} done", flush = True)
 
-    base = dll[0, 0, 0] # no smoothing, weakest shrinkage
+    base = dll[0, 0, 0] # first grid point: weakest shrinkage, least smoothing
     allowed = (np.abs(bias) < EDGE_BIAS_TOL) & (pstd < PULL_TOL)
     if not allowed.any():
-        raise RuntimeError(f"[{tag}] no smoothing setting has edge bias below {EDGE_BIAS_TOL:.0%} and pulls below {PULL_TOL}")
+        raise RuntimeError(f"[{tag}] no setting has cutoff bias below {EDGE_BIAS_TOL:.0%} and pulls below {PULL_TOL}")
     best = np.unravel_index(np.where(allowed, dll, -np.inf).argmax(), dll.shape)
     best_unconstrained = np.unravel_index(dll.argmax(), dll.shape)
-    choice = dict(sigma_g = sig_g[best[1]], sigma_c = sig_c[best[2]], alpha = alphas[best[0]])
-    print(f"[{tag}] likelihood-only optimum: sigma_g = {sig_g[best_unconstrained[1]]}, sigma_c = {sig_c[best_unconstrained[2]]}, "
-          f"alpha = {alphas[best_unconstrained[0]]}, edge bias {bias[best_unconstrained]:+.1%}, max pull std {pstd[best_unconstrained]:.2f}; "
-          f"chosen: {choice}, edge bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}")
+    as_choice = lambda ix: {pa: va[ix[0]], pr: vr[ix[1]], pc: vc[ix[2]]}
+    choice = as_choice(best)
+    print(f"[{tag}] likelihood-only optimum: {as_choice(best_unconstrained)}, cutoff bias {bias[best_unconstrained]:+.1%}, "
+          f"max pull std {pstd[best_unconstrained]:.2f}; chosen: {choice}, cutoff bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}")
 
-    fig, axes = plt.subplots(1, len(alphas), figsize = (3.2 * len(alphas), 3.2), sharey = True)
+    fig, axes = plt.subplots(1, len(va), figsize = (3.4 * len(va), 3.3), sharey = True)
     scale = 1e3 / n_test
     vmax = (dll.max() - base) * scale
-    for aa, ax in enumerate(axes):
+    for aa, ax in enumerate(np.atleast_1d(axes)):
         im = ax.imshow((dll[aa] - base) * scale, origin = "lower", cmap = "viridis", vmin = min(0, vmax * 0.5), vmax = vmax,
-                       extent = [-0.5, len(sig_c) - 0.5, -0.5, len(sig_g) - 0.5])
-        ax.set_xticks(range(len(sig_c)), [str(s) for s in sig_c])
-        ax.set_yticks(range(len(sig_g)), [str(s) for s in sig_g])
-        ax.set(xlabel = r"$\sigma_{G-RP}$ [bins of 0.1 mag]", title = rf"$\alpha$ = {alphas[aa]}")
+                       extent = [-0.5, len(vc) - 0.5, -0.5, len(vr) - 0.5], aspect = "auto")
+        ax.set_xticks(range(len(vc)), [str(x) for x in vc])
+        ax.set_yticks(range(len(vr)), [str(x) for x in vr])
+        ax.set(xlabel = LABELS[pc], title = f"{LABELS[pa]} = {va[aa]}")
         bad_ii, bad_jj = np.where(~allowed[aa])
         ax.plot(bad_jj, bad_ii, "x", color = "w", ms = 7, mew = 1.5)
         if aa == best[0]:
             ax.plot(best[2], best[1], "r*", ms = 14)
-    axes[0].set_ylabel(r"$\sigma_G$ [bins of 0.1 mag]")
+    np.atleast_1d(axes)[0].set_ylabel(LABELS[pr])
     fig.colorbar(im, ax = axes, label = r"held-out $\Delta\ln L$ per source [$10^{-3}$]", shrink = 0.8)
     fig.suptitle(f"Smoothing choice, {FACTORS[tag]}: held-out likelihood (higher is better)"
                  + f"; x = fails pull" + (" or cutoff-bias" if check_edge else "") + " test; star = chosen")
@@ -155,8 +163,8 @@ def choose_smoothing(n, k, tag, empty, check_edge):
     return choice, gain
 
 # ---------------------------------------------------------------- 2. calibration per region
-def calibration(n, k, choice, tag, empty):
-    sf_a = smooth(n[0], k[0], choice, empty)
+def calibration(n, k, choice, tag):
+    sf_a = smooth(n[0], k[0], choice, tag)
     fig, axes = plt.subplots(2, len(REGIONS), figsize = (3.3 * len(REGIONS), 6.8))
     summary = {}
     for row, (bins, lim) in enumerate([(np.linspace(0, 1, 21), 1.0), (np.linspace(0, 0.35, 15), 0.35)]):
@@ -193,10 +201,10 @@ def calibration(n, k, choice, tag, empty):
     return summary
 
 # ---------------------------------------------------------------- 3. pulls
-def pull_values(n, k, choice, empty, block_g = 5, block_c = 5):
+def pull_values(n, k, choice, tag, block_g = 5, block_c = 5):
     # held-out pulls (k_B - n_B S_A) / sigma, aggregated in blocks of 0.5 mag x 0.5 colour per healpixel so they are
     # near-Gaussian; std > 1 within a region means S_A is biased pixel by pixel (e.g. by over-smoothing)
-    sf_a = smooth(n[0], k[0], choice, empty)
+    sf_a = smooth(n[0], k[0], choice, tag)
     dom = DOMAIN.astype(float)
     def blocks(x):
         x = x * dom
@@ -215,8 +223,8 @@ def pull_values(n, k, choice, empty, block_g = 5, block_c = 5):
 def max_region_pull_std(pull):
     return max(np.nanstd(pull[pm]) for pm in REGIONS.values())
 
-def pulls(n, k, choice, tag, empty):
-    pull = pull_values(n, k, choice, empty)
+def pulls(n, k, choice, tag):
+    pull = pull_values(n, k, choice, tag)
 
     fig = plt.figure(figsize = (15, 7.5))
     xs = np.linspace(-5, 5, 200)
@@ -238,7 +246,7 @@ def pulls(n, k, choice, tag, empty):
 def injection(n, k, choice, seed = 1):
     rng = np.random.default_rng(seed)
     n_all, k_all = n.sum(axis = 0), k.sum(axis = 0)
-    truth_smooth = smooth(n_all, k_all, choice, 0.)
+    truth_smooth = smooth(n_all, k_all, choice, "xprv")
 
     truth_sharp = sharp_edge_truth(n, k)
 
@@ -246,9 +254,10 @@ def injection(n, k, choice, seed = 1):
     fig, axes = plt.subplots(1, 2, figsize = (11, 4), sharey = True)
     for ax, (tname, truth) in zip(axes, [("smooth truth", truth_smooth), ("sharp-edge truth (0.05 mag, cutoff varies by pixel)", truth_sharp)]):
         kf = rng.binomial(n[0].astype(np.int64), np.clip(truth, 0, 1)).astype(np.float32)
-        for label, pars, col in [("chosen smoothing", choice, "C0"),
-                                 ("no smoothing", dict(sigma_g = 0, sigma_c = 0, alpha = 1), "C3")]:
-            rec = smooth(n[0], kf, pars, 0.)
+        for label, build, col in [("chosen: plateau smoothing + monotone cutoff", lambda nn, kk: smooth(nn, kk, choice, "xprv"), "C0"),
+                                  ("previous: sky shrinkage only (alpha = 3)", lambda nn, kk: fsf.smooth_sf(nn, kk, 0, 0, 3), "C1"),
+                                  ("no smoothing", lambda nn, kk: fsf.smooth_sf(nn, kk, 0, 0, 1), "C3")]:
+            rec = build(n[0], kf)
             m = DOMAIN[None] & (n[0] > 0)
             err = (rec - truth)[m]
             nn = n[0][m]
@@ -275,16 +284,16 @@ def injection(n, k, choice, seed = 1):
     # bias of S given the TRUE S in the low-S range, per region: sparse pixels (high latitude) are pulled towards
     # their parent, whose cutoff differs; compare with how much mass weight actually sits there (real-star test)
     kf = np.random.default_rng(seed + 1).binomial(n[0].astype(np.int64), truth_sharp).astype(np.float32)
-    rec = smooth(n[0], kf, choice, 0.)
+    rec = smooth(n[0], kf, choice, "xprv")
     for name, pm in REGIONS.items():
         t = DOMAIN[None] & (n[0] > 0) & pm[:, None, None] & (truth_sharp > LOW_S[0]) & (truth_sharp < LOW_S[1])
         out[f"low-S bias given true S, {name}"] = round(float(np.average((rec / truth_sharp - 1)[t], weights = n[0][t])), 3)
     return out
 
 # ---------------------------------------------------------------- maps and curves for the report
-def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, empty_ab):
-    sf_x = smooth(n.sum(axis = 0), k.sum(axis = 0), choice, 0.)
-    sf_ab = smooth(n_ab.sum(axis = 0), k_ab.sum(axis = 0), choice_ab, empty_ab)
+def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab):
+    sf_x = smooth(n.sum(axis = 0), k.sum(axis = 0), choice, "xprv")
+    sf_ab = smooth(n_ab.sum(axis = 0), k_ab.sum(axis = 0), choice_ab, "ab")
     # raw fraction only where a bin holds >= 20 sources (grey elsewhere): at high latitude a 0.1 x 0.1 mag bin often
     # holds a single source, and the smoothed map relies on the sky shrinkage there
     raw = np.where(n.sum(axis = 0) >= 20, k.sum(axis = 0) / np.maximum(n.sum(axis = 0), 1), hp.UNSEEN)
@@ -304,8 +313,8 @@ def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, empty_ab):
     plt.close()
 
     # S vs G at representative sky positions: line = built from half A, points = held-out half B
-    sf_a = smooth(n[0], k[0], choice, 0.)
-    sf_ab_a = smooth(n_ab[0], k_ab[0], choice_ab, empty_ab)
+    sf_a = smooth(n[0], k[0], choice, "xprv")
+    sf_ab_a = smooth(n_ab[0], k_ab[0], choice_ab, "ab")
     places = [("north Galactic pole", 0, 88), ("anticentre plane", 180, 1), ("inner disk", 25, 2), ("bulge window", 1, -6)]
     fig, axes = plt.subplots(2, 4, figsize = (16, 7.5), sharey = True, sharex = True)
     for col, (name, l, b) in enumerate(places):
@@ -406,21 +415,21 @@ if __name__ == "__main__":
     sample_path = sys.argv[1] if len(sys.argv) > 1 else "data/gaia_data/clean_table.parquet"
     n, k = fsf.load_counts()
     n_ab, k_ab = fsf.load_abundance_counts()
-    empty_ab = k_ab.sum() / n_ab.sum()
+    EMPTY_AB = k_ab.sum() / n_ab.sum()
 
-    choice, gain = choose_smoothing(n, k, "xprv", 0., check_edge = True)
-    choice_ab, gain_ab = choose_smoothing(n_ab, k_ab, "ab", empty_ab, check_edge = False)
-    configured = (dict(sigma_g = fsf.SIGMA_G, sigma_c = fsf.SIGMA_C, alpha = fsf.ALPHA),
-                  dict(sigma_g = fsf.SIGMA_G_AB, sigma_c = fsf.SIGMA_C_AB, alpha = fsf.ALPHA_AB))
+    choice, gain = choose_smoothing(n, k, "xprv", check_edge = True)
+    choice_ab, gain_ab = choose_smoothing(n_ab, k_ab, "ab", check_edge = False)
+    configured = (dict(alpha = fsf.ALPHA, sigma_plateau = fsf.SIGMA_PLATEAU, sigma_tail = fsf.SIGMA_TAIL),
+                  dict(alpha = fsf.ALPHA_AB, sigma_g = fsf.SIGMA_G_AB, sigma_c = fsf.SIGMA_C_AB))
     print("chosen smoothing, XP+RV:", choice, f"(held-out gain {gain * 1e3:.2f}e-3 per source); configured:", configured[0])
     print("chosen smoothing, abundance:", choice_ab, f"(held-out gain {gain_ab * 1e3:.2f}e-3 per source); configured:", configured[1])
     if (choice, choice_ab) != configured:
         print("WARNING: held-out optimum differs from the settings in 3-format-selection-function.py")
 
-    print("calibration XP+RV:", calibration(n, k, choice, "xprv", 0.))
-    print("calibration abundance:", calibration(n_ab, k_ab, choice_ab, "ab", empty_ab))
-    print("pull std XP+RV:", pulls(n, k, choice, "xprv", 0.))
-    print("pull std abundance:", pulls(n_ab, k_ab, choice_ab, "ab", empty_ab))
+    print("calibration XP+RV:", calibration(n, k, choice, "xprv"))
+    print("calibration abundance:", calibration(n_ab, k_ab, choice_ab, "ab"))
+    print("pull std XP+RV:", pulls(n, k, choice, "xprv"))
+    print("pull std abundance:", pulls(n_ab, k_ab, choice_ab, "ab"))
     print("injection:", injection(n, k, choice))
-    sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, empty_ab)
+    sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab)
     print("real stars:", real_stars(sample_path, sf_best))

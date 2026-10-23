@@ -14,9 +14,10 @@
 # Steps:
 #   1. download binned Gaia counts (n sources, k with XP and RV) from the archive, in sky chunks, cached to disk;
 #      bin the A23 + AspGap table (n giants with RV and BP < 16.5, k with abundances) on the same grid
-#   2. smooth k and n with the same Gaussian kernel in (G, G-RP) within each healpixel, and shrink sparse
-#      healpixels towards their parent pixel (hierarchical, nested), so that each factor = k_smooth / n_smooth
-#      stays well defined and low-noise everywhere
+#   2. shrink sparse healpixels towards their parent pixel (hierarchical, nested), and smooth along G: for the
+#      XP+RV factor with plateau smoothing plus a tested monotone fit through the RVS cutoff (xprv_factor), for
+#      the abundance factor with a Gaussian kernel on k and n (smooth_sf), so that each factor stays well defined
+#      and low-noise everywhere without blurring the cutoff
 #   3. save S, both factors, the raw counts and all settings to data/selection_function/xp_rv_sf.npz
 #
 # The smoothing widths and shrinkage strengths were chosen by held-out likelihood on independent random halves
@@ -28,7 +29,8 @@ import time
 import numpy as np
 import pandas as pd
 import healpy as hp
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, gaussian_filter1d
+from scipy.stats import chi2
 
 OUT_DIR    = "data/selection_function"
 COUNTS_DIR = f"{OUT_DIR}/counts"
@@ -41,14 +43,23 @@ CHUNK_LEVEL = 2                  # download in 192 sky chunks (level-2 pixels) t
 G_LO, G_HI, DG = 6.0, 16.5, 0.1  # G magnitude grid
 C_LO, C_HI, DC = -0.5, 4.0, 0.1  # G - RP colour grid
 
-# smoothing (in units of grid bins) and shrinkage strength (pseudo-counts), chosen by 3-validate-selection-function.py:
-# best held-out likelihood among settings with held-out pull std < 1.15 in every Galactic region and (XP+RV) < 5%
-# bias at a sharp cutoff. The XP+RV factor gets no (G, G-RP) smoothing, because the RVS magnitude cutoff is sharper
-# than one 0.1 mag bin; noise is controlled by sky shrinkage alone. Rerun the validation if the grid changes.
-SIGMA_G = 0
-SIGMA_C = 0
-ALPHA   = 3
-SIGMA_G_AB = 2 # same, for the abundance-completeness factor (no sharp edges)
+# Smoothing settings, chosen by 3-validate-selection-function.py (best held-out likelihood among settings with
+# held-out pull std < 1.15 in every Galactic region and, for XP+RV, < 5% bias at a sharp cutoff). Rerun the
+# validation if the grid or these settings change.
+#
+# XP+RV factor (xprv_factor): S has a plateau at bright G and then the RVS cutoff, which is sharper than one 0.1 mag
+# bin, so it cannot be smoothed with a kernel along G without bias. Instead: Gaussian smoothing along G on the plateau
+# (G < G_SWITCH), a non-increasing (isotonic) fit along G from G_SWITCH - BLEND onwards, kept only where a likelihood
+# ratio test does not reject monotonicity, an optional light smoothing of that monotone fit, and a linear blend of
+# the two over G_SWITCH +- BLEND. All on top of the hierarchical sky shrinkage (ALPHA pseudo-counts).
+SIGMA_PLATEAU = 2     # bins of 0.1 mag
+SIGMA_TAIL    = 0.5   # bins of 0.1 mag, applied after the monotone fit
+ALPHA         = 3
+G_SWITCH      = 12.0  # mag; the RVS cutoff starts at G ~ 13-14.5 for giants, earlier in crowded fields
+BLEND         = 0.5   # mag
+P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rejected at this p-value
+# abundance-completeness factor: plain smoothing (it has no sharp edges)
+SIGMA_G_AB = 2
 SIGMA_C_AB = 0
 ALPHA_AB   = 3
 
@@ -158,7 +169,7 @@ def load_abundance_counts():
     f = np.load(AB_COUNTS)
     return f["n"], f["k"]
 
-def smooth_sf(n, k, sigma_g = SIGMA_G, sigma_c = SIGMA_C, alpha = ALPHA, empty = 0.):
+def smooth_sf(n, k, sigma_g, sigma_c, alpha, empty = 0.):
     # n, k: (N_PIX, N_G, N_C) counts. Returns S with the same shape. `empty` is the value for (G, G-RP) bins with
     # no sources anywhere on the sky.
     # 1) Nadaraya-Watson in (G, G-RP): smooth k and n with the same kernel, so well-populated bins dominate and
@@ -186,9 +197,57 @@ def smooth_sf(n, k, sigma_g = SIGMA_G, sigma_c = SIGMA_C, alpha = ALPHA, empty =
 
     return sf
 
+def pava_nonincreasing(y, w):
+    # weighted isotonic regression with a non-increasing constraint (pool-adjacent-violators)
+    vals, wts, cnt = [], [], []
+    for yi, wi in zip(y, w):
+        vals.append(yi); wts.append(wi); cnt.append(1)
+        while len(vals) > 1 and vals[-2] < vals[-1]:
+            wsum = wts[-2] + wts[-1]
+            vals[-2] = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / wsum if wsum > 0 else 0.5 * (vals[-2] + vals[-1])
+            wts[-2] = wsum
+            cnt[-2] += cnt[-1]
+            vals.pop(); wts.pop(); cnt.pop()
+    return np.repeat(vals, cnt), len(vals)
+
+def xprv_factor(n, k, sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, alpha = ALPHA, g_switch = G_SWITCH,
+                blend = BLEND, p_reject = P_REJECT, info = None):
+    # XP+RV factor from counts n, k (N_PIX, N_G, N_C); see the settings block at the top for the method
+    g_mid = 0.5 * (g_edges[1:] + g_edges[:-1])
+    s_raw  = smooth_sf(n, k, 0, 0, alpha)              # sky shrinkage only: unbiased at the cutoff, but noisy
+    s_plat = smooth_sf(n, k, sigma_plateau, 0, alpha)  # smoothed along G: fine on the plateau
+    i0 = int(np.searchsorted(g_mid, g_switch - blend))
+
+    tail = s_raw.copy()
+    w_fit = n + alpha                                  # effective counts behind each shrunk value
+    kept = rejected = 0
+    for p in range(N_PIX):
+        for c in range(N_C):
+            y = s_raw[p, i0:, c]
+            if np.all(np.diff(y) <= 0):                # already monotone
+                continue
+            iso, n_blocks = pava_nonincreasing(y, w_fit[p, i0:, c])
+            # likelihood ratio of the monotone fit against the unconstrained one, on this half's counts
+            nn, kk = n[p, i0:, c], k[p, i0:, c]
+            a, b = np.clip(y, 1e-9, 1 - 1e-9), np.clip(iso, 1e-9, 1 - 1e-9)
+            lr = 2 * np.sum(kk * np.log(a / b) + (nn - kk) * np.log((1 - a) / (1 - b)))
+            if lr < chi2.ppf(1 - p_reject, max(len(y) - n_blocks, 1)):
+                tail[p, i0:, c] = iso
+                kept += 1
+            else:
+                rejected += 1
+    if sigma_tail > 0: # light smoothing of the monotone fit (keeps it monotone)
+        tail[:, i0:, :] = gaussian_filter1d(tail[:, i0:, :], sigma_tail, axis = 1, mode = "nearest")
+
+    # continuous join: plateau below g_switch - blend, tail above g_switch + blend, linear in between
+    w = np.clip((g_switch + blend - g_mid) / (2 * blend), 0, 1)[None, :, None]
+    if info is not None:
+        info.update(monotone_fits = kept, monotone_rejected = rejected)
+    return w * s_plat + (1 - w) * tail
+
 def build_factors(n, k, n_ab, k_ab):
     # both factors from (summed or single-half) counts with the configured smoothing
-    sf_xprv = smooth_sf(n, k, SIGMA_G, SIGMA_C, ALPHA)
+    sf_xprv = xprv_factor(n, k)
     # giants outside the colour-magnitude range of the A23 table get the global abundance completeness
     sf_ab = smooth_sf(n_ab, k_ab, SIGMA_G_AB, SIGMA_C_AB, ALPHA_AB, empty = k_ab.sum() / n_ab.sum())
     return sf_xprv, sf_ab
@@ -201,7 +260,8 @@ def build_sf():
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
                         n = n.sum(axis = 0), k = k.sum(axis = 0), n_ab = n_ab.sum(axis = 0), k_ab = k_ab.sum(axis = 0),
                         g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL, nest = True, frame = "icrs",
-                        sigma_g = SIGMA_G, sigma_c = SIGMA_C, alpha = ALPHA,
+                        sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, alpha = ALPHA, g_switch = G_SWITCH,
+                        blend = BLEND, p_reject = P_REJECT,
                         sigma_g_ab = SIGMA_G_AB, sigma_c_ab = SIGMA_C_AB, alpha_ab = ALPHA_AB, selection = SELECTION)
 
     print(f"saved {SF_FILE}: {N_PIX} pixels x {N_G} G bins x {N_C} G-RP bins; Gaia: {n.sum():.4g} sources, "
