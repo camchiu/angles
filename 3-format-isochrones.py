@@ -30,8 +30,9 @@ def m_remnant(m, met):
 path1 = "data/isochrones/UBVR"
 path2 = "data/isochrones/WISE"
 
-gaia_iso_list = np.sort(os.listdir(path1))[1:] # get rid of desktop store file
-wise_iso_list = np.sort(os.listdir(path2))[1:]
+gaia_iso_list = np.sort([f for f in os.listdir(path1) if not f.startswith(".")]) # skip .DS_Store and other hidden files
+wise_iso_list = np.sort([f for f in os.listdir(path2) if not f.startswith(".")])
+assert len(gaia_iso_list) == len(wise_iso_list), f"{len(gaia_iso_list)} UBVR vs {len(wise_iso_list)} WISE isochrone files"
 
 keep_cols = ['EEP', 'log10_isochrone_age_yr', 'initial_mass', 'star_mass',
              'log_Teff', 'log_g', '[Fe/H]_init', '[Fe/H]',

@@ -4,10 +4,18 @@ os.environ["OMP_NUM_THREADS"]="1"
 os.environ["MKL_NUM_THREADS"]="1"
 os.environ["OPENBLAS_NUM_THREADS"]="1"
 
+import sys
 import numpy as np
 import gc
 import angles_utils
 import multiprocessing
+
+# usage: python run_angles.py [mid|lower|upper] [run name]
+# age percentile of the age-metallicity relation ("mid" is the production run; "lower"/"upper" are the age
+# systematics, previously run36_em/run36_ep), and the output directory output/run{run name}
+WHICH_AGE = sys.argv[1] if len(sys.argv) > 1 else "mid"
+assert WHICH_AGE in ("lower", "mid", "upper"), f"unknown age choice {WHICH_AGE}"
+RUN_NAME = sys.argv[2] if len(sys.argv) > 2 else "37_" + {"lower": "em", "mid": "mid", "upper": "ep"}[WHICH_AGE]
 
 ### set up ###
 # slice by action
@@ -38,7 +46,7 @@ iso_cache = {}
 for mm in range(nbin_mh):
     for alpha in ["loa", "hia", "gap"]:
         # get metallicity, predicted age
-        mh, logage = angles_utils.get_isoparams(mm, mh_vals, alpha, which_age = "lower")
+        mh, logage = angles_utils.get_isoparams(mm, mh_vals, alpha, which_age = WHICH_AGE)
         
         # get isochrone
         iso_pd = angles_utils.get_iso(logage, mh, alpha, plot = 0)
@@ -62,7 +70,7 @@ for mm in range(nbin_mh):
 
 ##############
 NANG = 20
-run = "36_em"
+run = RUN_NAME
 ##############
 
 MJ = MJerr = MJr = MJrerr = None
@@ -245,6 +253,8 @@ if __name__ == "__main__":
     angles_utils.init_agama()
 
     n = 64
+    os.makedirs(f"output/run{run}", exist_ok = True)
+    print(f"age: {WHICH_AGE}, output: output/run{run}", flush = True)
     MJ    = open_out("MJ",    np.float64, stat_shape)
     MJerr = open_out("MJerr", np.float64, stat_shape)
     MJr   = open_out("MJr", np.float64, stat_shape)
@@ -263,6 +273,8 @@ if __name__ == "__main__":
     VZ = open_out("VZ", np.float32, map_shape)
 
     done = open_out("done", np.uint8, done_shape)
+    if done.any(): # outputs are resumed, not overwritten: an old run directory would silently be reused
+        print(f"RESUMING output/run{run}: {int(done.sum())} of {done.size} action columns already done", flush = True)
 
     with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20) as pool:
         loop_vals = create_vals(nbin_J[0], nbin_J[1])
