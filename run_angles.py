@@ -10,19 +10,11 @@ import gc
 import angles_utils
 import multiprocessing
 
-# usage: python run_angles.py [mid|lower|upper] [run name]
-# age percentile of the age-metallicity relation ("mid" is the production run; "lower"/"upper" are the age
-# systematics, previously run36_em/run36_ep), and the output directory output/run{run name}
-WHICH_AGE = sys.argv[1] if len(sys.argv) > 1 else "mid"
-assert WHICH_AGE in ("lower", "mid", "upper"), f"unknown age choice {WHICH_AGE}"
-RUN_NAME = sys.argv[2] if len(sys.argv) > 2 else "37_" + {"lower": "em", "mid": "mid", "upper": "ep"}[WHICH_AGE]
-
 ### set up ###
 # slice by action
 edges = np.concatenate([np.arange(0, 16, 0.5), np.arange(16, 33, 1), np.arange(32, 68, 4), np.array([128])])
 edges = np.unique(edges)
-Jdata = np.load("data/cut_data/Jdata_25_gap/J_hia_mh20.npy")
-Jdata_hist, J_binning = np.histogramdd(Jdata[:, :3], bins=[edges, edges, np.linspace(-5000, 3000, 81)])
+J_binning = [edges, edges, np.linspace(-5000, 3000, 81)]
 Jlims = np.array([[0, 32], [0, 32], [-5000, 3000]])
 nbin_J = [len(J_binning[0])-1, len(J_binning[1])-1, len(J_binning[2])-1]
 
@@ -41,12 +33,22 @@ mh_binning = np.linspace(-2, 0.5, nbin_mh+1)
 mh_binning = np.round(mh_binning, 1)
 mh_vals = np.array([(mh_binning[i] + mh_binning[i+1]) / 2 for i in range(len(mh_binning) - 1)]) # mh_binning[:-1]
 
+##############
+NANG = 20
+# usage: python run_angles.py [run], e.g. 37_mid (default), 37_ep, 37_em; the suffix sets the age-metallicity relation
+# used ("ep"/"em": upper/lower age systematics), and outputs go to output/run{run}
+run = sys.argv[1] if len(sys.argv) > 1 else "37_mid"
+assert run.count("_") == 1 and run.split("_")[1] in ("mid", "ep", "em"), f"run name {run}: expected <number>_<mid/ep/em>"
+##############
+which_age = {"mid": "mid", "ep": "upper", "em": "lower"}[run.split("_")[1]]
+print(f"run{run}: {which_age} ages", flush = True)
+
 # cache isochrones
 iso_cache = {}
 for mm in range(nbin_mh):
     for alpha in ["loa", "hia", "gap"]:
         # get metallicity, predicted age
-        mh, logage = angles_utils.get_isoparams(mm, mh_vals, alpha, which_age = WHICH_AGE)
+        mh, logage = angles_utils.get_isoparams(mm, mh_vals, alpha, which_age = which_age)
         
         # get isochrone
         iso_pd = angles_utils.get_iso(logage, mh, alpha, plot = 0)
@@ -62,24 +64,22 @@ for mm in range(nbin_mh):
                "log_Teff": iso_pd["log_Teff"].values,
                "log_g": iso_pd["log_g"].values,
                "weight": iso_pd["weight"].values,
+               "nstarmstar_created": iso_pd["nstarmstar_created"].values,
                "nstarmstar_living": iso_pd["nstarmstar_living"].values,
                "nstarmstar_remnant": iso_pd["nstarmstar_remnant"].values}
         
         # save to cache
         iso_cache[(mm, alpha)] = iso
 
-##############
-NANG = 20
-run = RUN_NAME
-##############
-
-MJ = MJerr = MJr = MJrerr = None
-Ndat = NN = SF = None
+MJi = MJierr = MJ = MJerr = MJr = MJrerr = None
+GOFchi2 = None
+Ndat = SF = None
 X = Y = Z = None
 VX = VY = VZ = None
 done = None
 
 stat_shape = (nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3)
+gof_shape  = stat_shape + (3,) # chi2 of the 1D angle projections (theta_r, theta_z, theta_phi)
 map_shape  = (nbin_J[0], nbin_J[1], nbin_J[2], NANG ** 3)
 done_shape = (nbin_J[0], nbin_J[1])
 
@@ -93,20 +93,22 @@ def open_out(name, dtype, shape):
     return np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=shape)
 
 def init_worker():
-    global MJ, MJerr, MJr, MJrerr
-    global Ndat, NN, SF
+    global MJi, MJierr, MJ, MJerr, MJr, MJrerr
+    global Ndat, SF, GOFchi2
     global X, Y, Z
     global VX, VY, VZ
     global done
 
+    MJi = np.load(f"output/run{run}/MJi.npy", mmap_mode="r+")
+    MJierr = np.load(f"output/run{run}/MJierr.npy", mmap_mode="r+")
     MJ = np.load(f"output/run{run}/MJ.npy", mmap_mode="r+")
     MJerr = np.load(f"output/run{run}/MJerr.npy", mmap_mode="r+")
     MJr = np.load(f"output/run{run}/MJr.npy", mmap_mode="r+")
     MJrerr = np.load(f"output/run{run}/MJrerr.npy", mmap_mode="r+")
 
     Ndat = np.load(f"output/run{run}/Ndat.npy", mmap_mode="r+")
-    NN = np.load(f"output/run{run}/NN.npy", mmap_mode="r+")
     SF = np.load(f"output/run{run}/SF.npy", mmap_mode="r+")
+    GOFchi2 = np.load(f"output/run{run}/GOFchi2.npy", mmap_mode="r+")
 
     X = np.load(f"output/run{run}/X.npy", mmap_mode="r+")
     Y = np.load(f"output/run{run}/Y.npy", mmap_mode="r+")
@@ -119,14 +121,16 @@ def init_worker():
     done = np.load(f"output/run{run}/done.npy", mmap_mode="r+")
 
 def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
+    MJi_local   = np.zeros((nbin_J[2], nbin_mh, 3))
+    MJierr_local= np.zeros((nbin_J[2], nbin_mh, 3))
     MJ_local    = np.zeros((nbin_J[2], nbin_mh, 3))
     MJerr_local = np.zeros((nbin_J[2], nbin_mh, 3))
     MJr_local   = np.zeros((nbin_J[2], nbin_mh, 3))
     MJrerr_local= np.zeros((nbin_J[2], nbin_mh, 3))
 
     Ndat_local  = np.zeros((nbin_J[2], nbin_mh, 3))
-    NN_local    = np.zeros((nbin_J[2], nbin_mh, 3))
     SF_local    = np.zeros((nbin_J[2], nbin_mh, 3))
+    GOFchi2_local = np.full((nbin_J[2], nbin_mh, 3, 3), np.nan)
 
     X_local     = np.zeros((nbin_J[2], NANG**3))
     Y_local     = np.zeros((nbin_J[2], NANG**3))
@@ -139,7 +143,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
         # query dust for action
         action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
         # one independent action tuple per angle cell (J_patch = NANG**3): averages P over the action bin with
-        # 8000 draws instead of 20, and keeps angle cells independent as model_sum_variance assumes
+        # NANG**3 draws, and makes the cells independent, which model_sum_variance (MJerr) assumes
         coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
 
         # save action/angle reprojections
@@ -162,45 +166,36 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                     # data
                     T_hist = angles_utils.get_data_fast(ii, jj, kk, mm, alpha, J_vals, J_binning, mh_binning, Jlims, tbin = NANG, plot_cut = 0, plot_angle = 0)
 
-                    if (coord == [0]): # agama failed
-                        sf_grid_sum = [0]
-                        living_mass = [np.nan, np.nan]
-                        remnant_mass = [np.nan, np.nan]
-                        n_model_nonzero = 0
+                    # J_masses rows: initial (created), living, remnant mass; columns: value, error
+                    sf_grid_sum = np.zeros_like(T_hist)
+                    if np.nansum(T_hist) == 0: # no data in bin
+                        J_masses = np.full((3, 2), np.nan)
 
-                    elif np.nansum(T_hist) == 0: # no data in bin
-                        sf_grid_sum = [0]
-                        living_mass = [np.nan, np.nan]
-                        remnant_mass = [np.nan, np.nan]
-                        n_model_nonzero = 0
-                            
                     else:
                         # get cached isochrone
                         isochrone = iso_cache[(mm, alpha)]
 
                         # model
                         sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0,
-                                                              mh_bin = mh_vals[mm])
+                                                              mh_bin = mh_vals[mm]) # [M/H] dependence of abundance completeness
 
-                        if (np.nansum(sf_grid_sum) == 0) | (np.nansum(T_hist) == 0):
-                            living_mass = [0, 0]
-                            remnant_mass = [0, 0]
-                            n_model_nonzero = 0
-                            
+                        if np.nansum(sf_grid_sum) == 0: # data, but the model predicts no stars
+                            J_masses = np.zeros((3, 2))
+
                         else:
-                            __, living_mass, remnant_mass, n_model_nonzero = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
+                            __, J_masses, __, gof = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
+                            GOFchi2_local[kk, mm, aa] = [gof[ax]["chi2"] for ax in range(3)]
 
-                    MJ_local[kk, mm, aa]     = living_mass[0]
-                    MJerr_local[kk, mm, aa]  = living_mass[1]
-                    MJr_local[kk, mm, aa]    = remnant_mass[0]
-                    MJrerr_local[kk, mm, aa] = remnant_mass[1]
+                    MJi_local[kk, mm, aa], MJierr_local[kk, mm, aa] = J_masses[0]
+                    MJ_local[kk, mm, aa], MJerr_local[kk, mm, aa]   = J_masses[1]
+                    MJr_local[kk, mm, aa], MJrerr_local[kk, mm, aa] = J_masses[2]
 
-                    Ndat_local[kk, mm, aa]   = int(np.nansum(T_hist))
-                    NN_local[kk, mm, aa]     = n_model_nonzero # stars in angle cells with nonzero model (diagnostic; all stars are used)
+                    Ndat_local[kk, mm, aa]   = np.nansum(T_hist)
                     SF_local[kk, mm, aa]     = np.nansum(sf_grid_sum)
 
     gc.collect()
-    return MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, NN_local, SF_local, X_local, Y_local, Z_local, VX_local, VY_local, VZ_local
+    return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, X_local, Y_local, Z_local, VX_local, VY_local, VZ_local,
+            MJi_local, MJierr_local, GOFchi2_local)
 
 def create_vals(n_ii, n_jj):
     # create vals
@@ -229,16 +224,19 @@ def run_loop(output):
     MJrerr[ii, jj]= res[3]
 
     Ndat[ii, jj]  = res[4]
-    NN[ii, jj] = res[5]
-    SF[ii, jj] = res[6]
+    SF[ii, jj] = res[5]
 
-    X[ii, jj] = res[7]
-    Y[ii, jj] = res[8]
-    Z[ii, jj] = res[9]
+    X[ii, jj] = res[6]
+    Y[ii, jj] = res[7]
+    Z[ii, jj] = res[8]
 
-    VX[ii, jj] = res[10]
-    VY[ii, jj] = res[11]
-    VZ[ii, jj] = res[12]
+    VX[ii, jj] = res[9]
+    VY[ii, jj] = res[10]
+    VZ[ii, jj] = res[11]
+
+    MJi[ii, jj]    = res[12]
+    MJierr[ii, jj] = res[13]
+    GOFchi2[ii, jj] = res[14]
 
     done[ii, jj] = 1
 
@@ -255,15 +253,16 @@ if __name__ == "__main__":
 
     n = 64
     os.makedirs(f"output/run{run}", exist_ok = True)
-    print(f"age: {WHICH_AGE}, output: output/run{run}", flush = True)
+    MJi   = open_out("MJi",   np.float64, stat_shape)
+    MJierr= open_out("MJierr", np.float64, stat_shape)
     MJ    = open_out("MJ",    np.float64, stat_shape)
     MJerr = open_out("MJerr", np.float64, stat_shape)
     MJr   = open_out("MJr", np.float64, stat_shape)
     MJrerr= open_out("MJrerr", np.float64, stat_shape)
     
     Ndat  = open_out("Ndat",  np.float64, stat_shape)
-    NN = open_out("NN", np.float64, stat_shape)
     SF = open_out("SF", np.float64, stat_shape)
+    GOFchi2 = open_out("GOFchi2", np.float32, gof_shape)
 
     X = open_out("X", np.float32, map_shape)
     Y = open_out("Y", np.float32, map_shape)
@@ -284,7 +283,7 @@ if __name__ == "__main__":
             print(f"Finished {count}/{len(loop_vals)}: {ii} {jj}", flush=True)
         
     # explicit flush before trusting the file on disk
-    for arr in (MJ, MJerr, MJr, MJrerr, Ndat, NN, SF, X, Y, Z, VX, VY, VZ):
+    for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ):
         arr.flush()
             
     print(np.nansum(MJ) / 1e10)

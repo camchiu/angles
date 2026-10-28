@@ -7,6 +7,7 @@ import astropy.units as u
 from astropy.table import Table
 from astropy.units import UnitsWarning
 from scipy.interpolate import RegularGridInterpolator
+from scipy.stats import chi2
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
@@ -17,9 +18,8 @@ warnings.simplefilter('ignore', category = UnitsWarning)
 import healpy as hp     # pixel
 import agama
 import itertools
-
-import plot_utils
 import sf_utils
+import plot_utils
 
 # action labels
 j_labels = [r'$\log \, J_r$', r'$\log \, J_z$', r'$J_{\phi}$']
@@ -281,87 +281,20 @@ def find_ext(l, b, dist, mhs, teffs, loggs, E = np.array([])):
 ######### SELECTION FUNCTION ########
 #####################################
 
-# Selection probability as a function of (G, G - RP, sky position), built by 3-format-selection-function.py:
-# P(has XP spectrum and RV) x P(has AspGap [M/H] and [alpha/M]). The BP < 16.5 and other sample cuts are applied
-# deterministically in gaia_sf. mh_bin ([M/H] of the population being modelled) applies the metallicity
-# dependence of the abundance factor; None leaves it out.
+# All selection-function code (building the map, lookup, sample cuts, validation, diagnostics) is in sf_utils.py; see
+# the header of sf_utils.py. The map is S(pixel, G, G - RP) = P(has XP spectrum and RV) x P(in A23 Table 1, i.e.
+# CatWISE match) x P(has AspGap [M/H] and [alpha/M]), looked up at the reddened G and G - RP of each model star; the file
+# also holds the [M/H] correction of the abundance factor and the parallax-error model. It is loaded once here, so that
+# run_angles' worker processes share it. mh_bin ([M/H] of the population being modelled) applies the [M/H] dependence of
+# the abundance factor; None leaves it out.
 XP_RV_SF = sf_utils.load_sf("data/selection_function/xp_rv_sf.npz")
 def get_xp_sf(l, b, G_obs, RP_obs, ipix = None, mh_bin = None):
     return sf_utils.sf_lookup(XP_RV_SF, l, b, G_obs, G_obs - RP_obs, ipix = ipix, mh = mh_bin)
 
-# Gaia selection function: the deterministic sample cuts times the probability of passing the parallax cut
-# (catalogue parallax / parallax_error > 4), which depends on the measured catalogue errors at (ipix, G)
-def gaia_sf(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, ipix, BP_lim = 16.5):
-    sel_mask = ((G_obs < 16) & 
-                (BP_obs < BP_lim) & 
-                (Teff < 5200) & 
-                (logg < 3.5) & 
-                (W1_abs > -0.3 - 0.006 * (5500 - Teff)) & 
-                (W1_abs > -0.01 * (5300 - Teff)) & 
-                (G_obs - W2_obs < 0.2 + 0.77 * (BP_obs - W1_obs)))
-
-    return sel_mask * sf_utils.plx_pass_prob(XP_RV_SF, ipix, G_obs, 1 / dist_kpc)
-
 def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([]), mh_bin = None):
-    l = X_EEP_weight[:, 0]
-    b = X_EEP_weight[:, 1]
-    dist_kpc = X_EEP_weight[:, 2]
-    circ = X_EEP_weight[:, 3]
-    eep = X_EEP_weight[:, 4]
-
-    # get properties from isochrone at EEP
-    G_abs  = np.interp(eep, iso["EEP"], iso["Gaia_G_EDR3"])
-    BP_abs = np.interp(eep, iso["EEP"], iso["Gaia_BP_EDR3"])
-    RP_abs = np.interp(eep, iso["EEP"], iso["Gaia_RP_EDR3"])
-    W1_abs = np.interp(eep, iso["EEP"], iso["WISE_W1"])
-    W2_abs = np.interp(eep, iso["EEP"], iso["WISE_W2"])
-    mh     = np.interp(eep, iso["EEP"], iso["[Fe/H]"])
-    Teff   = 10 ** np.interp(eep, iso["EEP"], iso["log_Teff"])
-    logg   = np.interp(eep, iso["EEP"], iso["log_g"])
-
-    # distance modulus
-    dm = 5 * np.log10(dist_kpc * 1e3) - 5
-
-    A_G, A_BP, A_RP, A_W1, A_W2 = np.zeros(len(l)), np.zeros(len(l)), np.zeros(len(l)), np.zeros(len(l)), np.zeros(len(l))
-    pre_sf = (((G_abs + dm) < 16) & 
-              ((BP_abs + dm) < 16.5) & 
-              (Teff < 5200) & 
-              (logg < 3.5) & 
-              (W1_abs > -0.3 - 0.006 * (5500 - Teff)) & 
-              (W1_abs > -0.01 * (5300 - Teff)))
-    if len(E) != 0:
-        E = E[pre_sf]
-    A_G[pre_sf], A_BP[pre_sf], A_RP[pre_sf], A_W1[pre_sf], A_W2[pre_sf] = find_ext(l[pre_sf], b[pre_sf], dist_kpc[pre_sf], mh[pre_sf], Teff[pre_sf], logg[pre_sf], E = E)
-
-    # adjust mags for distance + extinction
-    G_obs  = G_abs + dm + A_G
-    BP_obs = BP_abs + dm + A_BP
-    RP_obs = RP_abs + dm + A_RP
-    W1_obs = W1_abs + dm + A_W1
-    W2_obs = W2_abs + dm + A_W2
-
-    # get selection function
-    # selection-function healpixel: column 6 from get_pos_eep, or computed for older callers
-    ipix_all = np.zeros(len(l), dtype = int)
-    if X_EEP_weight.shape[1] > 6:
-        ipix_all = X_EEP_weight[:, 6].astype(int)
-    elif pre_sf.any():
-        ipix_all[pre_sf] = sf_utils.sf_pixels(XP_RV_SF, l[pre_sf], b[pre_sf])
-
-    sf1, sf2 = np.zeros(len(l)), np.zeros(len(l))
-    sf1[pre_sf] = gaia_sf(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf],
-                          ipix_all[pre_sf])
-    sel = pre_sf & (sf1 > 1e-6)
-    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix_all[sel], mh_bin = mh_bin)
-
-    # problematic stars
-    if np.mean(mh) <= -1:
-        sf2 *= ~((circ > 0.98) & (BP_obs > 14.5))
-
-    if return_ext:
-        return sf1 * sf2, [A_G, A_BP, A_RP, A_W1, A_W2]
-    else:
-        return sf1 * sf2
+    # P(selected) = sample cuts (parallax cut probabilistic) x S(pixel, G, G - RP) x metal-poor veto, with extinction
+    # from find_ext
+    return sf_utils.selection_function(X_EEP_weight, iso, XP_RV_SF, find_ext, return_ext = return_ext, E = E, mh_bin = mh_bin)
 
 def get_pos_eep(ls, bs, dists, circ, eeps, iso):
     X = np.array([ls, bs, dists, circ]).T
@@ -453,97 +386,6 @@ def get_circularity(J):
     circularity = Lz / Lz_circular_atenergy # should be between -1 and 1
 
     return circularity
-
-# def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel = 30, n_dim = 3):
-#     # randomly chosen angles inside each bin
-#     Delta = 2 * np.pi / n_pixel
-#     bin_idx = np.indices((n_pixel,) * n_dim).reshape(n_dim, -1).T
-#     offset = np.random.uniform(0, Delta, size = bin_idx.shape)
-#     ang = bin_idx * Delta + offset
-#     perm = np.random.permutation(ang.shape[0])
-#     ang = ang[perm]
-
-#     if J_patch == 1:
-#         action = [inv_trans_action(action_trans[0]),
-#                   inv_trans_action(action_trans[1]), 
-#                   action_trans[2]]
-#         act = np.broadcast_to(action, (len(ang), n_dim))
-    
-#     else:
-#         Jr_lims    = inv_trans_action(J_binning[0][J_bin[0]]), inv_trans_action(J_binning[0][J_bin[0]+1])
-#         Jz_lims    = inv_trans_action(J_binning[1][J_bin[1]]), inv_trans_action(J_binning[1][J_bin[1]+1])
-#         Jphi_lims  = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
-
-#         Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
-#         Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
-#         Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
-
-#         act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
-#         act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
-#         act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
-
-#         act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
-    
-#     act_ang = np.hstack((act, ang))
-
-#     # torus mapping from J, theta --> x, v
-#     xv_out = action_mapper(point = act_ang, frequencies = False)
-
-#     # retry with good action values if NaN values or weird Y=0 line
-#     nan_zeros = np.isnan(xv_out).any(axis = 1) | (xv_out[:, 1] == 0)
-
-#     if (np.sum(nan_zeros) > 0) & (J_patch > 1):
-#         bad_Jr = np.unique(act_ang[nan_zeros, 0])
-#         bad_Jz = np.unique(act_ang[nan_zeros, 1])
-#         bad_Jp = np.unique(act_ang[nan_zeros, 2])
-        
-#         Jr_good = np.array(list(itertools.islice(itertools.cycle(Jr_vals[~np.isin(Jr_vals, bad_Jr)]), n_pixel**n_dim)))
-#         Jz_good = np.array(list(itertools.islice(itertools.cycle(Jz_vals[~np.isin(Jz_vals, bad_Jz)]), n_pixel**n_dim)))
-#         Jp_good = np.array(list(itertools.islice(itertools.cycle(Jp_vals[~np.isin(Jp_vals, bad_Jp)]), n_pixel**n_dim)))
-
-#         if (len(Jr_good) == 0) or (len(Jz_good) == 0) or (len(Jp_good) == 0):
-#             Jr_vals = np.random.uniform(Jr_lims[0], Jr_lims[1], size = J_patch)
-#             Jz_vals = np.random.uniform(Jz_lims[0], Jz_lims[1], size = J_patch)
-#             Jp_vals = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size = J_patch)
-
-#             act_Jr = np.array(list(itertools.islice(itertools.cycle(Jr_vals), n_pixel**n_dim)))
-#             act_Jz = np.array(list(itertools.islice(itertools.cycle(Jz_vals), n_pixel**n_dim)))
-#             act_Jp = np.array(list(itertools.islice(itertools.cycle(Jp_vals), n_pixel**n_dim)))
-
-#             act = np.hstack((act_Jr.reshape(-1, 1), act_Jz.reshape(-1, 1), act_Jp.reshape(-1, 1)))
-#             ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
-#             act_ang = np.hstack((act, ang))
-#             xv_out = action_mapper(point = act_ang, frequencies = False)
-        
-#         else:
-#             act = np.hstack((Jr_good.reshape(-1, 1), Jz_good.reshape(-1, 1), Jp_good.reshape(-1, 1)))
-#             ang = np.random.uniform(0, 2 * np.pi, size = (n_pixel ** n_dim, n_dim))
-        
-#             act_ang = np.hstack((act, ang))
-#             xv_out = action_mapper(point = act_ang, frequencies = False)
-
-#     # return 0 if still NaN/Y==0 values
-#     if (np.isnan(xv_out).any(axis=1) | (xv_out[:, 1] == 0)).any():
-#         return [0], [0], np.full(n_pixel**3, np.nan), [0]
-
-#     # circularity
-#     act = np.array(act)
-#     circularity = get_circularity(act.T)
-#     xv_out = np.hstack((xv_out, circularity.reshape(-1, 1)))
-
-#     # get galactocentric coords
-#     x, y, z    = xv_out[:, 0], xv_out[:, 1], xv_out[:, 2]
-#     vx, vy, vz = xv_out[:, 3], xv_out[:, 4], xv_out[:, 5]
-
-#     # convert to galactic coords (l, b, dist)
-#     kms = u.km / u.s
-#     coord = SkyCoord(x = x * u.kpc, y = y * u.kpc, z = z * u.kpc, 
-#                      v_x = vx * kms, v_y = vy * kms, v_z = vz * kms, frame = "galactocentric")
-#     l, b, dist_kpc = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc
-
-#     E = query_dust(l, b, dist_kpc)
-
-#     return coord, act_ang, xv_out, E
 
 def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50):
     n_total = n_pixel ** n_dim
@@ -671,38 +513,54 @@ def model_sum_variance(model_grid):
     blocks = model_grid.reshape(n // 2, 2, n // 2, 2, n // 2, 2).transpose(0, 2, 4, 1, 3, 5).reshape(-1, 8)
     return np.sum(8 * np.var(blocks, axis = 1, ddof = 1))
 
+def chi2_gof(data_grid, model_grid, min_expected = 5):
+    out = {}
+    for ax in range(3):
+        other = tuple(a for a in range(3) if a != ax)
+        d = np.nansum(data_grid, axis = other)
+        m = np.nansum(model_grid, axis = other)
+        m = m * d.sum() / m.sum()                # same normalisation as the fit
+        ok = m >= min_expected                   # chi2 needs >= ~5 expected stars per bin
+        chi2_val = np.sum((d[ok] - m[ok])**2 / m[ok])
+        dof = ok.sum() - 1                       # minus 1 for the fitted normalisation
+        out[ax] = {"chi2": chi2_val, "dof": dof, "chi2_red": chi2_val / dof if dof > 0 else np.nan,
+                   "p": chi2.sf(chi2_val, dof), "stars_skipped": d[~ok].sum()}
+    return out
+
 def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True):
     # unravel data, model
     data = data_grid.ravel()
     model = model_grid.ravel()
 
+    N_obs = np.nansum(data)
+    N_mod = np.nansum(model)
+    
     # check if model or grid has all zeros
-    if (np.nansum(model) == 0) | (np.nansum(data) == 0):
-        return 0, [0, 0], [0, 0], 0
+    if (N_obs == 0) | (N_mod == 0):
+        return 0, np.zeros((3, 2)), 0, np.nan
 
-    # With a single normalisation, the Poisson likelihood over angle cells is maximised at
-    # N_J = N_obs / P, where P = sum(model) is the fraction of living stars on this orbit that are observed.
-    # All observed stars are used: model == 0 in a cell only means its single sample missed the observable
-    # region, so dropping those stars (as an earlier version did) biased N_J low.
-    N_obs = np.sum(data)
-    P = np.sum(model)
-    bestnorm = N_obs / P
+    # ratio for Poisson likelihood
+    bestnorm = N_obs / N_mod
 
-    # stars in cells where the model is nonzero (saved as NN); Ndat - NN stars fall where the model is zero,
-    # a diagnostic of sampling noise or data-model mismatch
-    n_model_nonzero = int(np.sum(data[model > 0]))
-
-    # fractional error: Poisson on N_obs plus Monte Carlo sampling of P
-    frac_err = np.sqrt(1 / N_obs + model_sum_variance(model_grid) / P**2)
+    # fractional error: Poisson on N_obs plus Monte Carlo sampling of model
+    frac_err = np.sqrt(1 / N_obs + model_sum_variance(model_grid) / N_mod**2)
 
     # find mass of pixel
+    nstar2mstar_created = np.median(isochrone["nstarmstar_created"])
+    Jpixel_created = bestnorm * nstar2mstar_created
+    Jpixel_created_err = Jpixel_created * frac_err
+    
     nstar2mstar_living = np.median(isochrone["nstarmstar_living"])
-    nstar2mstar_remnant = np.median(isochrone["nstarmstar_remnant"])
     Jpixel_living = bestnorm * nstar2mstar_living
     Jpixel_living_err = Jpixel_living * frac_err
-
+    
+    nstar2mstar_remnant = np.median(isochrone["nstarmstar_remnant"])
     Jpixel_remnant = bestnorm * nstar2mstar_remnant
     Jpixel_remnant_err = Jpixel_remnant * frac_err
+
+    J_masses = np.array([[Jpixel_created, Jpixel_created_err], [Jpixel_living, Jpixel_living_err], [Jpixel_remnant, Jpixel_remnant_err]])
+
+    gof = chi2_gof(data_grid, model_grid)
 
     # plot
     if plot:
@@ -710,15 +568,15 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
         round_action = np.round(action_inv_trans).astype(int).tolist()
         par = r"(\vec{\theta} \mid \vec{J} =$" + f"{round_action})"
 
-        good_Thist  = data_grid * (model_grid != 0)
-        good_sfgrid = model_grid * (model_grid != 0)
-        __, __, vmaxes = plot_utils.plotT_3dhist(good_Thist, title = r"Data: $N_{\rm obs}" + par + f", N = {int(np.sum(data))}", tbin = tbin, perc = 98)
-        __, __, __ = plot_utils.plotT_3dhist(bestnorm * good_sfgrid, title = r"Model: $N_J \cdot N_{\rm pred}" + par + ", where $N_J$ = {:.2E}".format(bestnorm) + 
-             r" and $M_J =$ {:.2E} $M_\odot$".format(nstar2mstar_living), tbin = tbin, input_vmax = vmaxes)
+        good_data = data_grid * (model_grid != 0)
+        good_model = model_grid * (model_grid != 0)
+        __, __, vmaxes = plot_utils.plotT_3dhist(good_data, title = r"Data: $N_{\rm obs}" + par + f", N = {int(np.sum(data))}", tbin = tbin, perc = 98)
+        __, __, __ = plot_utils.plotT_3dhist(bestnorm * good_model, title = r"Model: $N_J \cdot N_{\rm pred}" + par + ", where $N_J$ = {:.2E}".format(bestnorm) + 
+             r" and $M_J =$ {:.2E} $M_\odot$".format(Jpixel_living), tbin = tbin, input_vmax = vmaxes)
         
-        resids = (good_Thist - bestnorm * good_sfgrid) / np.sqrt(bestnorm * good_sfgrid)
+        resids = (good_data - bestnorm * good_model) / np.sqrt(bestnorm * good_model)
         plot_utils.plotT_3dhist(resids, tbin = tbin,
-                     title = r"Normalized Residuals: $N_{\rm obs}" + par + r"$ - N_J \cdot N_{\rm pred}" + par, # + "\nSkew = {:.2f}, Poisson deviance = {}".format(skew, int(poisson_deviance)), 
+                     title = r"Normalized Residuals: $N_{\rm obs}" + par + r"$ - N_J \cdot N_{\rm pred}" + par + ", p-values = " + ", ".join("{:.2f}".format(gof[ax]["p"]) for ax in range(3)),
                      equal_lims = True, perc = 97, cmap = "RdBu")
 
-    return bestnorm, [Jpixel_living, Jpixel_living_err], [Jpixel_remnant, Jpixel_remnant_err], n_model_nonzero
+    return bestnorm, J_masses, N_obs, gof

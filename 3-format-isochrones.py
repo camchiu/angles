@@ -138,8 +138,11 @@ for ii in range(len(gaia_iso_list)):
         delta_m = edges[1:] - edges[:-1]
 
         # compute weights
+        m_iso_min = init_ms[0]
         m_TO = init_ms.max()
         N_LIVING = scipy.integrate.quad(kroupa_imf, M_LO, m_TO)[0]
+        N_CREATED = scipy.integrate.quad(kroupa_imf, M_LO, M_HI)[0]
+        M_CREATED = scipy.integrate.quad(kroupa_imf_m, M_LO, M_HI)[0]
         wj = imf / N_LIVING
 
         # living mass per living star, including stars below the isochrone's lowest mass
@@ -152,9 +155,10 @@ for ii in range(len(gaia_iso_list)):
         iso_cut["delta_m"]    = delta_m
         iso_cut["imf_weight"] = imf
         iso_cut["weight"]     = wj
-        iso_cut["nstarmstar_created"] = np.sum(wj * init_ms)
-        iso_cut["nstarmstar_living"] = m_living
-        iso_cut["nstarmstar_living_uncorrected"] = m_living_covered # pre-fix value, kept to rescale old runs
+        iso_cut["nstarmstar_created"] = M_CREATED / N_LIVING       # mass formed (0.1-100 Msun) per living star
+        iso_cut["nstarmstar_living"] = m_living                    # includes the dwarfs below the isochrone's lowest mass
+        iso_cut["nstarmstar_living_covered"] = m_living_covered    # isochrone masses only (the pre-fix value)
+        iso_cut["nstarmstar_living_uncovered"] = m_living - m_living_covered
         iso_cut["min_initial_mass"] = init_ms[0]
         iso_cut["nstarmstar_remnant"] = scipy.integrate.quad(lambda m: m_remnant(m, feh_gaia) * kroupa_imf(m), m_TO, M_HI)[0] / N_LIVING
 
