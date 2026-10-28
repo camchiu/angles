@@ -81,9 +81,10 @@ P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rej
 SIGMA_G_AB = 2
 SIGMA_C_AB = 0.5
 ALPHA_AB   = 3
-# A23-inclusion (CatWISE) factor: same smoother as the abundance factor
-SIGMA_G_A23 = 2
-SIGMA_C_A23 = 0
+# A23-inclusion (CatWISE) factor: same smoother as the abundance factor; settings from the held-out test
+# (`python sf_utils.py validate`, figures 1-3 a23)
+SIGMA_G_A23 = 4
+SIGMA_C_A23 = 0.5
 ALPHA_A23   = 3
 
 # metallicity dependence of the abundance factor: S_ab(pixel, G, G-RP) x rho([M/H] | G range, sky zone).
@@ -207,8 +208,12 @@ PLX_COUNTS_DIR = f"{OUT_DIR}/plx_counts"
 LS_LO, LS_HI, DLS = -2.5, 0.5, 0.02                     # log10(parallax_error / mas) histogram grid
 N_LS = int(round((LS_HI - LS_LO) / DLS))
 PLX_G_RANGES = np.array([6.0, 13.0, 15.0, 16.5])        # G ranges with their own sky term (crowding hits faint stars)
-PLX_QUANTILES = np.array([0.1, 0.3, 0.5, 0.7, 0.9])     # equal-weight quadrature of the scatter about the sky median,
-                                                        # per G range and sky zone (pixel_zones)
+PLX_QUANTILES = (np.arange(20) + 0.5) / 20              # equal-weight quadrature of the scatter about the sky median,
+                                                        # per G range and sky zone (pixel_zones). 20 points: the
+                                                        # error distribution has a heavy upper tail (6-parameter and
+                                                        # crowded solutions) that fails the cut even for nearby stars;
+                                                        # 5 points missed it and overstated P(pass) by 2-3%, while
+                                                        # 20 points agree with 40 to 0.1%
 PLX_ALPHA = 50.0                                        # pseudo-stars for shrinking a pixel's sky term to its parent
 
 def plx_chunk_query(lo, hi):
@@ -584,7 +589,8 @@ def build_sf(table_path = AB_TABLE):
     print("abundance completeness vs [M/H]: AspGap - XGBoost offsets per bin", np.round(stars["mh_offset"], 3),
           "; rho range", np.round(ab_rho.min(), 3), "-", np.round(ab_rho.max(), 3))
     plx_logsig, plx_q = plx_sigma_model(load_plx_counts().sum(axis = 0))
-    print("parallax errors: residual quantiles (dex) per G range", np.round(plx_q, 3))
+    print("parallax errors: residual quantiles (dex), range over sky zones, per G range:",
+          [(round(float(q.min()), 3), round(float(q.max()), 3)) for q in plx_q])
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
                         sf_a23 = sf_a23.astype(np.float32), n_a23 = n_a23.sum(axis = 0), k_a23 = k_a23.sum(axis = 0),
                         sigma_g_a23 = SIGMA_G_A23, sigma_c_a23 = SIGMA_C_A23, alpha_a23 = ALPHA_A23,
@@ -611,6 +617,8 @@ def load_sf(path = SF_FILE, factors = False):
     keys = ["sf", "g_edges", "c_edges"] + (["sf_xprv", "sf_ab", "n", "k", "n_ab", "k_ab"] if factors else [])
     sf = {key: f[key] for key in keys}
     # [M/H] correction of the abundance factor, parallax-error model, A23 factor (maps built before these lack them)
+    if "sf_a23" in f.files:
+        sf["sf_a23_included"] = True                  # sf = sf_xprv * sf_a23 * sf_ab
     for key in ["ab_rho", "mh_ab_edges", "g_ab_edges", "pix_zone", "plx_logsig", "plx_q", "plx_g_ranges"] + \
                (["sf_a23", "n_a23", "k_a23"] if factors else []):
         if key in f.files:
@@ -619,6 +627,13 @@ def load_sf(path = SF_FILE, factors = False):
     if not (bool(f["nest"]) and str(f["frame"]) == "icrs"):
         raise ValueError(f"{path}: expected a nested ICRS healpix map")
     return sf
+
+def require_keys(sf, keys, what):
+    # a map built by an older version of build_sf lacks some arrays: say so instead of failing deep inside the model
+    missing = [key for key in keys if key not in sf]
+    if missing:
+        raise KeyError(f"selection-function map has no {missing} (needed for {what}); it was built by an older "
+                       f"version of sf_utils: rerun `python sf_utils.py build`")
 
 def sf_pixels(sf, l, b):
     # Galactic (l, b) in deg -> nested ICRS healpix index of the map (GAIA_HEALPIX_INDEX convention)
@@ -651,7 +666,8 @@ def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf", mh = None):
     # G < 16 and BP < 16.5, keep it inside anyway); colours are clamped, since giant colours lie inside the grid
     bad = ~(np.isfinite(G) & np.isfinite(G_RP)) | (G < sf["g_edges"][0]) | (G > sf["g_edges"][-1])
     out[bad] = 0
-    if mh is not None and key in ("sf", "sf_ab") and "ab_rho" in sf:
+    if mh is not None and key in ("sf", "sf_ab"):
+        require_keys(sf, ["ab_rho", "mh_ab_edges", "g_ab_edges", "pix_zone"], "the [M/H] correction of the abundance factor")
         out = out * ab_rho_factor(sf, ipix, G, mh)
     return out
 
@@ -677,11 +693,18 @@ def plx_pass_prob(sf, ipix, G, plx_true):
     return ndtr((np.atleast_1d(plx_true)[:, None] - 4 * sig) / (f * sig)).mean(axis = 1)
 
 def ab_rho_factor(sf, ipix, G, mh):
-    # metallicity correction of the abundance factor, rho([M/H] | G range, sky zone of the pixel), nearest cell
+    # metallicity correction of the abundance factor, rho([M/H] | G range, sky zone of the pixel): nearest cell in G
+    # and zone, linear in [M/H] between bin centres (flat beyond the outer centres). Interpolating matters because
+    # the model's 0.1 dex [M/H] bins are centred on -0.25 and +0.25, exactly on edges of the rho bins.
     def cell(x, edges):
         return np.clip(np.digitize(x, edges) - 1, 0, len(edges) - 2)
-    return sf["ab_rho"][cell(np.broadcast_to(mh, np.shape(G)), sf["mh_ab_edges"]), cell(G, sf["g_ab_edges"]),
-                        sf["pix_zone"][ipix]]
+    edges = sf["mh_ab_edges"]
+    mid = 0.5 * (edges[1:] + edges[:-1])
+    t = np.clip(np.interp(np.broadcast_to(mh, np.shape(G)), mid, np.arange(len(mid))), 0, len(mid) - 1)
+    i0 = np.minimum(np.floor(t).astype(int), len(mid) - 2)
+    w = t - i0
+    ig, iz = cell(G, sf["g_ab_edges"]), sf["pix_zone"][ipix]
+    return (1 - w) * sf["ab_rho"][i0, ig, iz] + w * sf["ab_rho"][i0 + 1, ig, iz]
 
 #####################################
 ###### 4. MODEL SIDE ################
@@ -752,6 +775,9 @@ def selection_function(X_EEP_weight, iso, sf, ext_func, return_ext = False, E = 
     RP_obs = RP_abs + dm + A_RP
     W1_obs = W1_abs + dm + A_W1
     W2_obs = W2_abs + dm + A_W2
+
+    require_keys(sf, ["plx_logsig", "plx_q", "plx_g_ranges", "pix_zone", "sf_a23_included"],
+                 "the parallax cut and the A23 (CatWISE) factor")
 
     # healpixel of the map: column 6 from angles_utils.get_pos_eep, or computed here
     ipix = np.zeros(len(l), dtype = int)
