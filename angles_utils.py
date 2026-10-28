@@ -283,10 +283,11 @@ def find_ext(l, b, dist, mhs, teffs, loggs, E = np.array([])):
 
 # Selection probability as a function of (G, G - RP, sky position), built by 3-format-selection-function.py:
 # P(has XP spectrum and RV) x P(has AspGap [M/H] and [alpha/M]). The BP < 16.5 and other sample cuts are applied
-# deterministically in gaia_sf.
+# deterministically in gaia_sf. mh_bin ([M/H] of the population being modelled) applies the metallicity
+# dependence of the abundance factor; None leaves it out.
 XP_RV_SF = sf_utils.load_sf("data/selection_function/xp_rv_sf.npz")
-def get_xp_sf(l, b, G_obs, RP_obs, ipix = None):
-    return sf_utils.sf_lookup(XP_RV_SF, l, b, G_obs, G_obs - RP_obs, ipix = ipix)
+def get_xp_sf(l, b, G_obs, RP_obs, ipix = None, mh_bin = None):
+    return sf_utils.sf_lookup(XP_RV_SF, l, b, G_obs, G_obs - RP_obs, ipix = ipix, mh = mh_bin)
 
 # parallax / error from G_obs (via https://gea.esac.esa.int/archive/documentation/GEDR3/Data_processing/chap_simulated/sec_cu2GOG/ssec_cu2errmod.html)
 def G_to_plxerr(G):
@@ -313,7 +314,7 @@ def gaia_sf(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, BP_lim 
     
     return sel_mask
 
-def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([])):
+def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([]), mh_bin = None):
     l = X_EEP_weight[:, 0]
     b = X_EEP_weight[:, 1]
     dist_kpc = X_EEP_weight[:, 2]
@@ -356,7 +357,7 @@ def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([])):
     sf1[pre_sf] = gaia_sf(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf])        
     sel = pre_sf & (sf1 > 0)
     ipix = X_EEP_weight[sel, 6].astype(int) if X_EEP_weight.shape[1] > 6 else None # column 6 from get_pos_eep
-    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix)
+    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix, mh_bin = mh_bin)
 
     # problematic stars
     if np.mean(mh) <= -1:
@@ -627,7 +628,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
 
     return coord, act_ang, xv_out, E
 
-def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1):
+def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1, mh_bin = None):
     if coord == [0]:
         return [0], [0], [0]
 
@@ -639,7 +640,7 @@ def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30,
     # apply selection function
     sf_grid_sum = np.zeros(n_pixel**3, dtype=np.float64)
     X_EEP_weight = get_pos_eep(l, b, dist_kpc, circ, eeps, isochrone)
-    sf = selection_function(X_EEP_weight, isochrone, E = np.repeat(E, len(eeps), axis = 0)) 
+    sf = selection_function(X_EEP_weight, isochrone, E = np.repeat(E, len(eeps), axis = 0), mh_bin = mh_bin)
     # sf_grid = sf.reshape((n_pixel**3, len(eeps)))
     sf_weighted = sf * X_EEP_weight[:, 5]
     sf_grid_weighted = sf_weighted.reshape((n_pixel**3, len(eeps)))

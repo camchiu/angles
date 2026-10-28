@@ -62,6 +62,16 @@ P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rej
 SIGMA_G_AB = 2
 SIGMA_C_AB = 0
 ALPHA_AB   = 3
+# metallicity dependence of the abundance factor: S_ab(pixel, G, G-RP) x rho([M/H] | G range, sky zone).
+# At fixed (pixel, G, G-RP), AspGap completeness depends on metallicity in the Galactic plane (held out: -13% to +5%
+# at |b| < 3 deg; flat at |b| > 10 deg), and the model works per [M/H] bin. rho is measured in coarse cells, with
+# RHO_PSEUDO pseudo-counts towards 1. Sky zones: |b| bands, with the bands below 15 deg split into the inner Galaxy
+# (|l| < 30 deg) and the rest, since completeness differs between them at the same latitude.
+MH_AB_EDGES = np.array([-2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5])
+G_AB_EDGES  = np.array([6.0, 12.0, 13.0, 14.0, 15.0, 16.5])
+B_AB_EDGES  = np.array([0.0, 3.0, 6.0, 15.0, 30.0, 90.0])  # |b| in deg, of the healpixel centre
+L_INNER     = 30.0                                       # |l| in deg below which a plane pixel counts as inner Galaxy
+RHO_PSEUDO  = 20.0
 
 SELECTION = "has_xp_continuous AND radial_velocity IS NOT NULL"
 
@@ -169,6 +179,60 @@ def load_abundance_counts():
     f = np.load(AB_COUNTS)
     return f["n"], f["k"]
 
+def pixel_zones():
+    # sky zone of each healpixel centre for the abundance metallicity correction: index of the |b| band, plus
+    # len(B_AB_EDGES) - 1 for inner-Galaxy pixels (|l| < L_INNER) in bands below 15 deg
+    ra, dec = hp.pix2ang(2**HP_LEVEL, np.arange(N_PIX), nest = True, lonlat = True)
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    gal = SkyCoord(ra = ra * u.deg, dec = dec * u.deg).galactic
+    absb, absl = np.abs(gal.b.deg), np.abs(gal.l.wrap_at(180 * u.deg).deg)
+    band = np.clip(np.digitize(absb, B_AB_EDGES) - 1, 0, len(B_AB_EDGES) - 2)
+    inner = (absl < L_INNER) & (absb < 15)
+    return band + inner * (len(B_AB_EDGES) - 1)
+
+N_ZONES = 2 * (len(B_AB_EDGES) - 1)
+
+def abundance_star_table(table_path = AB_TABLE, seed = 0):
+    # Per-star version of the abundance_counts parent sample (same rows, same seeded halves), with the metallicity
+    # each star is placed at. Stars without AspGap values have no AspGap [M/H], so every star is placed by its A23
+    # XGBoost [M/H], shifted onto the AspGap scale by the median AspGap - XGBoost offset in each [M/H] bin.
+    df = pd.read_parquet(table_path, columns = ["ra", "dec", "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag",
+                                                "radial_velocity", "mh", "am", "mh_xgboost"])
+    half = np.random.default_rng(seed).integers(0, 2, len(df))
+    G, C = df["phot_g_mean_mag"].values, (df["phot_g_mean_mag"] - df["phot_rp_mean_mag"]).values
+    parent = np.isfinite(df["radial_velocity"].values) & (df["phot_bp_mean_mag"].values < 16.5) & np.isfinite(G) & np.isfinite(C)
+    ig = np.where(parent, np.floor((G - G_LO) / DG), -1).astype(int)
+    ic = np.where(parent, np.floor((C - C_LO) / DC), -1).astype(int)
+    ok = parent & (ig >= 0) & (ig < N_G) & (ic >= 0) & (ic < N_C) & np.isfinite(df["mh_xgboost"].values)
+
+    mh, mh_x = df["mh"].values[ok], df["mh_xgboost"].values[ok]
+    both = np.isfinite(mh)
+    centres = 0.5 * (MH_AB_EDGES[1:] + MH_AB_EDGES[:-1])
+    ib = np.digitize(mh_x[both], MH_AB_EDGES) - 1
+    offset = np.array([np.median((mh - mh_x)[both][ib == j]) if np.sum(ib == j) > 100 else 0. for j in range(len(centres))])
+    return dict(ipix = hp.ang2pix(2**HP_LEVEL, df["ra"].values[ok], df["dec"].values[ok], nest = True, lonlat = True),
+                ig = ig[ok], ic = ic[ok], G = G[ok], half = half[ok],
+                has_ab = np.isfinite(mh) & np.isfinite(df["am"].values[ok]),
+                mh_place = mh_x + np.interp(mh_x, centres, offset), mh_offset = offset)
+
+def abundance_rho(stars, sf_ab, use = None, zones = None):
+    # rho[M, G range, zone] = (observed + RHO_PSEUDO) / (predicted + RHO_PSEUDO) abundance counts, where predicted
+    # sums S_ab over the stars in the cell; then rescaled so each (G range, zone) keeps its predicted total, so only
+    # the split across [M/H] changes and the validated (pixel, G, G-RP) structure is untouched.
+    use = np.ones(len(stars["ipix"]), bool) if use is None else use
+    zones = pixel_zones() if zones is None else zones
+    pred = sf_ab[stars["ipix"], stars["ig"], stars["ic"]][use]
+    shape = (len(MH_AB_EDGES) - 1, len(G_AB_EDGES) - 1, N_ZONES)
+    cell = np.ravel_multi_index([np.clip(np.digitize(stars["mh_place"][use], MH_AB_EDGES) - 1, 0, shape[0] - 1),
+                                 np.clip(np.digitize(stars["G"][use], G_AB_EDGES) - 1, 0, shape[1] - 1),
+                                 zones[stars["ipix"][use]]], shape)
+    K = np.bincount(cell, stars["has_ab"][use].astype(float), np.prod(shape)).reshape(shape)
+    P = np.bincount(cell, pred, np.prod(shape)).reshape(shape)
+    rho = (K + RHO_PSEUDO) / (P + RHO_PSEUDO)
+    rho *= P.sum(axis = 0, keepdims = True) / np.maximum((rho * P).sum(axis = 0, keepdims = True), 1e-30)
+    return rho
+
 def smooth_sf(n, k, sigma_g, sigma_c, alpha, empty = 0.):
     # n, k: (N_PIX, N_G, N_C) counts. Returns S with the same shape. `empty` is the value for (G, G-RP) bins with
     # no sources anywhere on the sky.
@@ -252,12 +316,19 @@ def build_factors(n, k, n_ab, k_ab):
     sf_ab = smooth_sf(n_ab, k_ab, SIGMA_G_AB, SIGMA_C_AB, ALPHA_AB, empty = k_ab.sum() / n_ab.sum())
     return sf_xprv, sf_ab
 
-def build_sf():
+def build_sf(table_path = AB_TABLE):
     n, k = load_counts()
     n_ab, k_ab = load_abundance_counts()
     sf_xprv, sf_ab = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0))
     sf = sf_xprv * sf_ab
+    stars = abundance_star_table(table_path)
+    zones = pixel_zones()
+    ab_rho = abundance_rho(stars, sf_ab, zones = zones)
+    print("abundance completeness vs [M/H]: AspGap - XGBoost offsets per bin", np.round(stars["mh_offset"], 3),
+          "; rho range", np.round(ab_rho.min(), 3), "-", np.round(ab_rho.max(), 3))
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
+                        ab_rho = ab_rho, mh_ab_edges = MH_AB_EDGES, g_ab_edges = G_AB_EDGES, pix_zone = zones.astype(np.int16),
+                        mh_offset = stars["mh_offset"],
                         n = n.sum(axis = 0), k = k.sum(axis = 0), n_ab = n_ab.sum(axis = 0), k_ab = k_ab.sum(axis = 0),
                         g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL, nest = True, frame = "icrs",
                         sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, alpha = ALPHA, g_switch = G_SWITCH,

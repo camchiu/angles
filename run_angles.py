@@ -179,7 +179,8 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                         isochrone = iso_cache[(mm, alpha)]
 
                         # model
-                        sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0)
+                        sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0,
+                                                              mh_bin = mh_vals[mm])
 
                         if (np.nansum(sf_grid_sum) == 0) | (np.nansum(T_hist) == 0):
                             living_mass = [0, 0]

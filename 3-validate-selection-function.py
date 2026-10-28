@@ -16,7 +16,10 @@
 # Note: the smoothing is tuned on half-size counts and then applied to the full counts, so the final map is
 # very slightly over-smoothed; the calibration and pull tests share the tuning split.
 #
-# Usage: python 3-validate-selection-function.py [sample.parquet]
+#   6. abundance factor vs metallicity: held-out observed / predicted abundance completeness per [M/H] bin and
+#      region, without and with the metallicity correction rho
+#
+# Usage: python 3-validate-selection-function.py [sample.parquet] [combined_full_table.parquet]
 #   sample.parquet needs columns l, b, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag
 #   (default: data/gaia_data/clean_table.parquet). Figures go to plots/sf_validation/.
 #   The comparison with the previous BP-only selection function runs ~192 Gaia archive jobs (cached).
@@ -411,8 +414,47 @@ def real_stars(sample_path, sf_best):
                 frac_below_005_old_absb_lt5 = round(float(np.mean(s_old[absb < 5] < 0.05)), 4),
                 frac_below_005_new_absb_lt5 = round(float(np.mean(s_new[absb < 5] < 0.05)), 4))
 
+# ---------------------------------------------------------------- 6. abundance factor vs metallicity
+def abundance_metallicity(table_path, choice_ab, seed = 0):
+    # build S_ab and rho from half A (stars and counts), test on the stars of half B
+    stars = fsf.abundance_star_table(table_path, seed)
+    n_ab, k_ab = fsf.load_abundance_counts()
+    sf_ab_a = smooth(n_ab[0], k_ab[0], choice_ab, "ab")
+    zones = fsf.pixel_zones()
+    rho_a = fsf.abundance_rho(stars, sf_ab_a, use = stars["half"] == 0, zones = zones)
+    b = stars["half"] == 1
+    pred0 = sf_ab_a[stars["ipix"], stars["ig"], stars["ic"]][b]
+    sf = {"ab_rho": rho_a, "mh_ab_edges": fsf.MH_AB_EDGES, "g_ab_edges": fsf.G_AB_EDGES, "pix_zone": zones}
+    pred1 = pred0 * sf_utils.ab_rho_factor(sf, stars["ipix"][b], stars["G"][b], stars["mh_place"][b])
+    obs = stars["has_ab"][b].astype(float)
+    im = np.clip(np.digitize(stars["mh_place"][b], fsf.MH_AB_EDGES) - 1, 0, len(fsf.MH_AB_EDGES) - 2)
+    mh_mid = 0.5 * (fsf.MH_AB_EDGES[1:] + fsf.MH_AB_EDGES[:-1])
+    pix_region = {name: pm[stars["ipix"][b]] for name, pm in REGIONS.items()}
+    fig, axes = plt.subplots(1, len(REGIONS), figsize = (3.3 * len(REGIONS), 3.4), sharey = True)
+    worst = {"before": 0., "after": 0.}
+    for ax, (name, pm) in zip(axes, pix_region.items()):
+        for pred, lab, col, key in [(pred0, "position, G, G-RP only", "C3", "before"), (pred1, "with [M/H] correction", "C0", "after")]:
+            r, e = [], []
+            for j in range(len(mh_mid)):
+                m = pm & (im == j)
+                if pred[m].sum() > 200:
+                    r.append(obs[m].sum() / pred[m].sum()); e.append(np.sqrt(obs[m].sum()) / pred[m].sum())
+                    worst[key] = max(worst[key], abs(r[-1] - 1))
+                else:
+                    r.append(np.nan); e.append(np.nan)
+            ax.errorbar(mh_mid, r, e, fmt = "o-", ms = 4, color = col, label = lab)
+        ax.axhline(1, color = "0.6", lw = 1); ax.axhspan(0.98, 1.02, color = "0.9", zorder = 0)
+        ax.set(title = name, xlabel = "[M/H] (XGBoost, on the AspGap scale)")
+    axes[0].set_ylabel("held-out observed / predicted\nabundance completeness"); axes[0].legend(fontsize = 8, frameon = False)
+    fig.suptitle("Abundance factor vs metallicity: built from half A, tested on half B (grey band = +-2%)")
+    plt.savefig(f"{PLOT_DIR}/9_abundance_metallicity.png", dpi = 150, bbox_inches = "tight")
+    plt.close()
+    return dict(max_abs_dev_before = round(worst["before"], 3), max_abs_dev_after = round(worst["after"], 3),
+                mh_offset = np.round(stars["mh_offset"], 3).tolist())
+
 if __name__ == "__main__":
     sample_path = sys.argv[1] if len(sys.argv) > 1 else "data/gaia_data/clean_table.parquet"
+    table_path = sys.argv[2] if len(sys.argv) > 2 else fsf.AB_TABLE
     n, k = fsf.load_counts()
     n_ab, k_ab = fsf.load_abundance_counts()
     EMPTY_AB = k_ab.sum() / n_ab.sum()
@@ -433,3 +475,4 @@ if __name__ == "__main__":
     print("injection:", injection(n, k, choice))
     sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab)
     print("real stars:", real_stars(sample_path, sf_best))
+    print("abundance vs metallicity:", abundance_metallicity(table_path, choice_ab))

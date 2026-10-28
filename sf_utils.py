@@ -10,6 +10,10 @@ def load_sf(path = "data/selection_function/xp_rv_sf.npz"):
     f = np.load(path)
     sf = {key: f[key] for key in ["sf", "g_edges", "c_edges"]}
     sf["nside"] = 2**int(f["hp_level"])
+    # optional: metallicity dependence of the abundance factor (see 3-format-selection-function.py)
+    for key in ["ab_rho", "mh_ab_edges", "g_ab_edges", "pix_zone"]:
+        if key in f.files:
+            sf[key] = f[key]
     if not (bool(f["nest"]) and str(f["frame"]) == "icrs"):
         raise ValueError(f"{path}: expected a nested ICRS healpix map")
     return sf
@@ -19,10 +23,18 @@ def sf_pixels(sf, l, b):
     icrs = SkyCoord(l = np.atleast_1d(l) * u.deg, b = np.atleast_1d(b) * u.deg, frame = "galactic").icrs
     return hp.ang2pix(sf["nside"], icrs.ra.deg, icrs.dec.deg, nest = True, lonlat = True)
 
-def sf_lookup(sf, l, b, G, G_RP, ipix = None):
+def ab_rho_factor(sf, ipix, G, mh):
+    # metallicity correction of the abundance factor, rho([M/H] | G range, sky zone of the pixel), nearest cell
+    def cell(x, edges):
+        return np.clip(np.digitize(x, edges) - 1, 0, len(edges) - 2)
+    return sf["ab_rho"][cell(np.broadcast_to(mh, np.shape(G)), sf["mh_ab_edges"]), cell(G, sf["g_ab_edges"]),
+                        sf["pix_zone"][ipix]]
+
+def sf_lookup(sf, l, b, G, G_RP, ipix = None, mh = None):
     # Selection probability at sky position (l, b) for a star with apparent G and G - RP (extinction included).
     # Nearest healpixel; bilinear interpolation between bin centres in (G, G - RP). ipix (from sf_pixels) can be
-    # passed to skip the coordinate transform.
+    # passed to skip the coordinate transform. If mh ([M/H] of the population being modelled) is given and the map
+    # has it, the abundance factor's metallicity dependence is applied.
     if ipix is None:
         ipix = sf_pixels(sf, l, b)
     G, G_RP = np.atleast_1d(G).astype(float), np.atleast_1d(G_RP).astype(float)
@@ -43,4 +55,6 @@ def sf_lookup(sf, l, b, G, G_RP, ipix = None):
     # G < 16 and BP < 16.5, keep it inside anyway); colours are clamped, since giant colours lie inside the grid
     bad = ~(np.isfinite(G) & np.isfinite(G_RP)) | (G < sf["g_edges"][0]) | (G > sf["g_edges"][-1])
     out[bad] = 0
+    if mh is not None and "ab_rho" in sf:
+        out = out * ab_rho_factor(sf, ipix, G, mh)
     return out
