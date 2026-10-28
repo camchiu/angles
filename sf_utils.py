@@ -97,6 +97,8 @@ G_AB_EDGES  = np.array([6.0, 12.0, 13.0, 14.0, 15.0, 16.5])
 B_AB_EDGES  = np.array([0.0, 3.0, 6.0, 15.0, 30.0, 90.0])  # |b| in deg, of the healpixel centre
 L_INNER     = 30.0                                       # |l| in deg below which a plane pixel counts as inner Galaxy
 RHO_PSEUDO  = 20.0
+MH_MODEL_WIDTH = 0.1     # width of the model's [M/H] bins (run_angles.py, angles_utils.mh_binning); rho is averaged
+                         # over each bin, so the bins centred on -0.25 and +0.25, which straddle rho edges, mix two cells
 
 
 SELECTION = "has_xp_continuous AND radial_velocity IS NOT NULL"
@@ -640,12 +642,12 @@ def sf_pixels(sf, l, b):
     icrs = SkyCoord(l = np.atleast_1d(l) * u.deg, b = np.atleast_1d(b) * u.deg, frame = "galactic").icrs
     return hp.ang2pix(sf["nside"], icrs.ra.deg, icrs.dec.deg, nest = True, lonlat = True)
 
-def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf", mh = None):
+def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf", mh = None, mh_width = MH_MODEL_WIDTH):
     # Selection probability at sky position (l, b) for a star with apparent G and G - RP (extinction included).
     # Nearest healpixel; bilinear interpolation between bin centres in (G, G - RP). ipix (from sf_pixels) can be
     # passed to skip the coordinate transform. key = "sf_xprv" / "sf_a23" / "sf_ab" looks up one factor
-    # (load_sf(factors = True)). If mh ([M/H] of the population being modelled) is given and the map has it, the
-    # abundance factor's metallicity dependence is applied.
+    # (load_sf(factors = True)). If mh (centre of the [M/H] bin being modelled, of width mh_width) is given, the
+    # abundance factor's metallicity dependence is applied, averaged over the bin.
     if ipix is None:
         ipix = sf_pixels(sf, l, b)
     G, G_RP = np.atleast_1d(G).astype(float), np.atleast_1d(G_RP).astype(float)
@@ -668,7 +670,7 @@ def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf", mh = None):
     out[bad] = 0
     if mh is not None and key in ("sf", "sf_ab"):
         require_keys(sf, ["ab_rho", "mh_ab_edges", "g_ab_edges", "pix_zone"], "the [M/H] correction of the abundance factor")
-        out = out * ab_rho_factor(sf, ipix, G, mh)
+        out = out * ab_rho_factor(sf, ipix, G, mh, width = mh_width)
     return out
 
 # Gaia parallax-uncertainty inflation for isolated sources with RUWE < 1.4 and Lindegren-corrected parallaxes,
@@ -692,19 +694,27 @@ def plx_pass_prob(sf, ipix, G, plx_true):
     f = plx_inflation(G)[:, None] if PLX_INFLATE else 1.
     return ndtr((np.atleast_1d(plx_true)[:, None] - 4 * sig) / (f * sig)).mean(axis = 1)
 
-def ab_rho_factor(sf, ipix, G, mh):
+def ab_rho_factor(sf, ipix, G, mh, width = 0.):
     # metallicity correction of the abundance factor, rho([M/H] | G range, sky zone of the pixel): nearest cell in G
-    # and zone, linear in [M/H] between bin centres (flat beyond the outer centres). Interpolating matters because
-    # the model's 0.1 dex [M/H] bins are centred on -0.25 and +0.25, exactly on edges of the rho bins.
+    # and zone; in [M/H] piecewise constant in the cells it was measured in (as validated), averaged over
+    # [mh - width/2, mh + width/2]. width = 0 for individual stars; the model passes its bin width, so its bins centred
+    # on -0.25 and +0.25, which straddle rho edges, get the overlap-weighted mean of the two cells instead of whichever
+    # cell floating-point rounding picks. Beyond the outer edges the outer cells apply.
     def cell(x, edges):
         return np.clip(np.digitize(x, edges) - 1, 0, len(edges) - 2)
-    edges = sf["mh_ab_edges"]
-    mid = 0.5 * (edges[1:] + edges[:-1])
-    t = np.clip(np.interp(np.broadcast_to(mh, np.shape(G)), mid, np.arange(len(mid))), 0, len(mid) - 1)
-    i0 = np.minimum(np.floor(t).astype(int), len(mid) - 2)
-    w = t - i0
+    edges, rho = sf["mh_ab_edges"], sf["ab_rho"]
     ig, iz = cell(G, sf["g_ab_edges"]), sf["pix_zone"][ipix]
-    return (1 - w) * sf["ab_rho"][i0, ig, iz] + w * sf["ab_rho"][i0 + 1, ig, iz]
+    mh = np.broadcast_to(mh, np.shape(G)).astype(float)
+    point = rho[cell(mh, edges), ig, iz]
+    if width <= 0:
+        return point
+    lo = np.clip(mh - width / 2, edges[0], edges[-1])
+    hi = np.clip(mh + width / 2, edges[0], edges[-1])
+    out = np.zeros(np.shape(G))
+    for j in range(len(edges) - 1):
+        out += np.clip(np.minimum(hi, edges[j + 1]) - np.maximum(lo, edges[j]), 0, None) * rho[j, ig, iz]
+    span = hi - lo
+    return np.where(span > 0, out / np.where(span > 0, span, 1), point)
 
 #####################################
 ###### 4. MODEL SIDE ################

@@ -157,6 +157,8 @@ nbin_mh = 25
 mh_binning = np.linspace(-2, 0.5, nbin_mh+1)
 mh_binning = np.round(mh_binning, 2)
 mh_vals =  np.array([(mh_binning[i] + mh_binning[i+1]) / 2 for i in range(len(mh_binning) - 1)])
+assert np.allclose(np.diff(mh_binning), sf_utils.MH_MODEL_WIDTH), "sf_utils.MH_MODEL_WIDTH must match the [M/H] bins"
+
 
 def feh_str(feh):
     sign = "m" if feh < 0 else "p"
