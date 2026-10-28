@@ -30,8 +30,9 @@ def m_remnant(m, met):
 path1 = "data/isochrones/UBVR"
 path2 = "data/isochrones/WISE"
 
-gaia_iso_list = np.sort(os.listdir(path1))[1:] # get rid of desktop store file
-wise_iso_list = np.sort(os.listdir(path2))[1:]
+gaia_iso_list = np.sort([f for f in os.listdir(path1) if not f.startswith(".")]) # skip .DS_Store and other hidden files
+wise_iso_list = np.sort([f for f in os.listdir(path2) if not f.startswith(".")])
+assert len(gaia_iso_list) == len(wise_iso_list)
 
 keep_cols = ['EEP', 'log10_isochrone_age_yr', 'initial_mass', 'star_mass',
              'log_Teff', 'log_g', '[Fe/H]_init', '[Fe/H]',
@@ -100,23 +101,30 @@ for ii in range(len(gaia_iso_list)):
         delta_m = edges[1:] - edges[:-1]
 
         # compute weights
+        m_iso_min = init_ms[0]
         m_TO = init_ms.max()
         N_LIVING = scipy.integrate.quad(kroupa_imf, M_LO, m_TO)[0]
+        N_CREATED = scipy.integrate.quad(kroupa_imf, M_LO, M_HI)[0]
+        M_CREATED = scipy.integrate.quad(kroupa_imf_m, M_LO, M_HI)[0]
         wj = imf / N_LIVING
         
         # save in df
         iso_cut["delta_m"]    = delta_m
         iso_cut["imf_weight"] = imf
         iso_cut["weight"]     = wj
-        iso_cut["nstarmstar_created"] = np.sum(wj * init_ms)
-        iso_cut["nstarmstar_living"] = np.sum(wj * star_ms)
+        iso_cut["nstarmstar_created"] = M_CREATED / N_LIVING
+        iso_cut["nstarmstar_living_covered"] = np.sum(wj * star_ms)
+        iso_cut["nstarmstar_living_uncovered"] = scipy.integrate.quad(kroupa_imf_m, M_LO, m_iso_min)[0] / N_LIVING
+        iso_cut["nstarmstar_living"] = iso_cut["nstarmstar_living_covered"] + iso_cut["nstarmstar_living_uncovered"]
         iso_cut["nstarmstar_remnant"] = scipy.integrate.quad(lambda m: m_remnant(m, feh_gaia) * kroupa_imf(m), m_TO, M_HI)[0] / N_LIVING
 
         if cc == 0:
             isochrone = iso_cut
         else:
             isochrone = pd.concat((isochrone, iso_cut))
-    
+
+    print("difference: x{:.2f}-{:.2f}".format(np.min(isochrone["nstarmstar_living"] / isochrone["nstarmstar_living_covered"]), np.max(isochrone["nstarmstar_living"] / isochrone["nstarmstar_living_covered"])))
+
     teff_mask = (10 ** isochrone["log_Teff"]) < 5200
     logg_mask = (isochrone["log_g"] < 3.5)
     isochrone = isochrone[teff_mask & logg_mask]
