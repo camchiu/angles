@@ -369,6 +369,8 @@ def old_bp_sf():
                   AND phot_bp_mean_mag > 6 AND phot_bp_mean_mag < 16.5
                 GROUP BY ipix, ibp"""
         df = Gaia.launch_job_async(q).get_results().to_pandas()
+        if len(df) >= fsf.ROW_CAP:
+            raise RuntimeError(f"old BP map, chunk {chunk}: result hit the archive row cap")
         df.to_csv(path + ".tmp", index = False)
         os.replace(path + ".tmp", path)
     df = pd.concat([pd.read_csv(f"{cdir}/chunk_{cc:03d}.csv") for cc in range(12 * 4**fsf.CHUNK_LEVEL)])

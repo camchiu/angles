@@ -81,11 +81,10 @@ N_C   = int(round((C_HI - C_LO) / DC))
 g_edges = G_LO + DG * np.arange(N_G + 1)
 c_edges = C_LO + DC * np.arange(N_C + 1)
 
-def chunk_query(chunk):
+def chunk_query(lo, hi):
     # source_id encodes the level-12 nested ICRS healpix index as source_id // 2^35, so a level-L pixel is a
     # contiguous source_id range (fast on the archive). MOD(random_index, 2) splits Gaia into two independent
     # random halves (random_index is Gaia's random permutation index; source_id itself is almost always even).
-    span = 4**(12 - CHUNK_LEVEL) * 2**35
     return f"""
     SELECT to_integer(GAIA_HEALPIX_INDEX({HP_LEVEL}, source_id)) AS ipix,
            to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
@@ -96,7 +95,7 @@ def chunk_query(chunk):
            SUM(to_integer(IF_THEN_ELSE('radial_velocity IS NOT NULL', 1.0, 0.0))) AS k_rv,
            SUM(to_integer(IF_THEN_ELSE('has_xp_continuous', 1.0, 0.0))) AS k_xp
     FROM gaiadr3.gaia_source
-    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+    WHERE source_id >= {lo} AND source_id < {hi}
       AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI}
       AND g_rp > {C_LO} AND g_rp < {C_HI}
     GROUP BY ipix, ig, ic, half
@@ -105,29 +104,52 @@ def chunk_query(chunk):
 def download_counts(max_tries = 5):
     download_chunks(chunk_query, COUNTS_DIR, max_tries)
 
-def download_chunks(query, out_dir, max_tries = 5):
-    # run query(chunk) for every sky chunk, caching each result; reruns resume from the cached chunks
+ROW_CAP = 50_000 # the Gaia archive returns at most this many rows per anonymous async job, silently
+
+def fetch_range(query, lo, hi, max_tries = 5):
+    # run query(lo, hi) on a source_id range (a nested healpix pixel); if the result hits the archive's row cap,
+    # split the pixel into its 4 children and concatenate. Callers sum rows (np.add.at) or keep one row per source,
+    # so concatenated pieces are equivalent to one complete result.
     from astroquery.gaia import Gaia
+    for attempt in range(max_tries):
+        try:
+            df = Gaia.launch_job_async(query(lo, hi)).get_results().to_pandas()
+            break
+        except Exception as err:
+            print(f"source_id range [{lo}, {hi}): attempt {attempt + 1} failed ({err}); retrying", flush = True)
+            time.sleep(30 * (attempt + 1))
+    else:
+        raise RuntimeError(f"range [{lo}, {hi}) failed {max_tries} times; rerun to resume from the cached chunks")
+    if len(df) < ROW_CAP:
+        return df
+    if hi - lo <= 2**35:
+        raise RuntimeError(f"range [{lo}, {hi}) is a single level-12 pixel and still hits the {ROW_CAP}-row cap")
+    step = (hi - lo) // 4
+    return pd.concat([fetch_range(query, lo + q * step, lo + (q + 1) * step, max_tries) for q in range(4)],
+                     ignore_index = True)
+
+def download_chunks(query, out_dir, max_tries = 5):
+    # run query(lo, hi) for every sky chunk (a level-CHUNK_LEVEL pixel, i.e. a source_id range), caching each
+    # complete result; reruns resume from the cached chunks
     os.makedirs(out_dir, exist_ok = True)
     n_chunks = 12 * 4**CHUNK_LEVEL
+    span = 4**(12 - CHUNK_LEVEL) * 2**35
 
     for chunk in range(n_chunks):
         path = f"{out_dir}/chunk_{chunk:03d}.csv"
         if os.path.exists(path):
             continue
+        df = fetch_range(query, chunk * span, (chunk + 1) * span, max_tries)
+        df.to_csv(path + ".tmp", index = False)
+        os.replace(path + ".tmp", path) # only complete chunks are ever cached
+        n_src = df["n"].sum() if "n" in df else len(df) # aggregated counts, or one row per source
+        print(f"chunk {chunk + 1}/{n_chunks}: {len(df)} rows, {n_src} sources", flush = True)
 
-        for attempt in range(max_tries):
-            try:
-                df = Gaia.launch_job_async(query(chunk)).get_results().to_pandas()
-                df.to_csv(path + ".tmp", index = False)
-                os.replace(path + ".tmp", path) # only complete chunks are ever cached
-                print(f"chunk {chunk + 1}/{n_chunks}: {len(df)} bins, {df['n'].sum()} sources", flush = True)
-                break
-            except Exception as err:
-                print(f"chunk {chunk}: attempt {attempt + 1} failed ({err}); retrying", flush = True)
-                time.sleep(30 * (attempt + 1))
-        else:
-            raise RuntimeError(f"chunk {chunk} failed {max_tries} times; rerun to resume from the cached chunks")
+    # a chunk cached by an older version of this script may have been cut at the cap
+    capped = [cc for cc in range(n_chunks) if sum(1 for __ in open(f"{out_dir}/chunk_{cc:03d}.csv")) - 1 == ROW_CAP]
+    if capped:
+        raise RuntimeError(f"{out_dir}: chunks {capped} hold exactly {ROW_CAP} rows (archive row cap); "
+                           "delete them and rerun")
 
 # ------------------------------------------------------------------------------------------------ parallax errors
 # The sample requires (zero-point-corrected catalogue parallax) / parallax_error > 4 (inherited from A23 Table 2,
@@ -143,8 +165,7 @@ PLX_QUANTILES = np.array([0.1, 0.3, 0.5, 0.7, 0.9])     # equal-weight quadratur
                                                         # per G range and sky zone (pixel_zones)
 PLX_ALPHA = 50.0                                        # pseudo-stars for shrinking a pixel's sky term to its parent
 
-def plx_chunk_query(chunk):
-    span = 4**(12 - CHUNK_LEVEL) * 2**35
+def plx_chunk_query(lo, hi):
     return f"""
     SELECT to_integer(GAIA_HEALPIX_INDEX({HP_LEVEL}, source_id)) AS ipix,
            to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
@@ -152,7 +173,7 @@ def plx_chunk_query(chunk):
            to_integer(MOD(random_index, 2)) AS half,
            COUNT(*) AS n
     FROM gaiadr3.gaia_source
-    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+    WHERE source_id >= {lo} AND source_id < {hi}
       AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI} AND phot_bp_mean_mag < 16.5
       AND g_rp > 0.5 AND g_rp < 2.5 AND has_xp_continuous = 'True' AND radial_velocity IS NOT NULL
       AND parallax_error > 0
