@@ -18,6 +18,11 @@
 #
 #   6. abundance factor vs metallicity: held-out observed / predicted abundance completeness per [M/H] bin and
 #      region, without and with the metallicity correction rho
+#   7. parallax cut: (a) the catalogue parallax_error model on held-out data (median offset and quantile coverage
+#      per region and G range); (b) edge density: with each sample star's distance as truth, the predicted ratio of
+#      stars at parallax/error 4-5 to 5-6 per Galactocentric radius, against the observed ratio, for the new
+#      probabilistic cut and the old hard step; (c) impact: P(pass) of the new cut over the old step at orbit-like
+#      positions along each star's line of sight (0.7-1.3 x its distance), per radius
 #
 # Usage: python 3-validate-selection-function.py [sample.parquet] [combined_full_table.parquet]
 #   sample.parquet needs columns l, b, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag
@@ -452,6 +457,103 @@ def abundance_metallicity(table_path, choice_ab, seed = 0):
     return dict(max_abs_dev_before = round(worst["before"], 3), max_abs_dev_after = round(worst["after"], 3),
                 mh_offset = np.round(stars["mh_offset"], 3).tolist())
 
+# ---------------------------------------------------------------- 7. parallax cut
+def old_plx_err(G):
+    # the pre-launch performance model the old hard step used (angles_utils.G_to_plxerr before this change)
+    z = np.maximum(10**(0.4 * (12 - 15)), 10**(0.4 * (G - 15)))
+    return 1e-3 * np.sqrt(40 + 800 * z + 30 * z**2)
+
+def parallax_checks(table_path, seed = 0, n_sub = 2_000_000):
+    out = {}
+    # (a) error model, built from half A, tested on half B
+    h = fsf.load_plx_counts()
+    zones = fsf.pixel_zones()
+    logsig_a, q_a = fsf.plx_sigma_model(h[0], zones)
+    ls_mid = fsf.LS_LO + fsf.DLS * (np.arange(fsf.N_LS) + 0.5)
+    rg = np.clip(np.digitize(g_mid, fsf.PLX_G_RANGES) - 1, 0, len(fsf.PLX_G_RANGES) - 2)
+    resid = ls_mid[None, None, :] - logsig_a[..., None]                       # (N_PIX, N_G, N_LS)
+    cover = {}
+    for name, pm in REGIONS.items():
+        for r in range(len(fsf.PLX_G_RANGES) - 1):
+            w = h[1][pm][:, rg == r, :]; x = resid[pm][:, rg == r, :]
+            tot = w.sum()
+            if tot < 1000:
+                continue
+            med = np.interp(0.5, np.cumsum(w.ravel()[np.argsort(x.ravel())]) / tot, np.sort(x.ravel()))
+            # fraction of half-B stars below each pixel's quantile, interpolating within the 0.02 dex bins
+            qz = q_a[r, zones[pm]]                                            # (pixels in region, n_quantiles)
+            frac = [(w * np.clip((qz[:, k, None, None] - (x - fsf.DLS / 2)) / fsf.DLS, 0, 1)).sum() / tot
+                    for k in range(len(fsf.PLX_QUANTILES))]
+            cover[(name, r)] = (10**med - 1, frac)
+    out["sigma_median_offset_max"] = round(max(abs(v[0]) for v in cover.values()), 3)
+    out["sigma_quantile_coverage_maxdev"] = round(max(max(abs(np.array(v[1]) - fsf.PLX_QUANTILES)) for v in cover.values()), 3)
+
+    # sample stars: RV, BP < 16.5, abundances, [M/H] in range; distance as truth
+    df = pd.read_parquet(table_path, columns = ["l", "b", "ra", "dec", "parallax", "parallax_error", "phot_g_mean_mag", "phot_bp_mean_mag",
+                                                "radial_velocity", "mh", "am", "d_kpc"])
+    df = df[np.isfinite(df.radial_velocity) & (df.phot_bp_mean_mag < 16.5) & np.isfinite(df.mh) & np.isfinite(df.am)
+            & (df.mh > -2) & (df.mh < 0.5) & np.isfinite(df.d_kpc) & (df.d_kpc > 0)]
+    if len(df) > n_sub:
+        df = df.sample(n_sub, random_state = seed)
+    sf = sf_utils.load_sf(fsf.SF_FILE)
+    ipix = hp.ang2pix(nside, df.ra.values, df.dec.values, nest = True, lonlat = True)
+    lr, br, d, G = np.radians(df.l.values), np.radians(df.b.values), df.d_kpc.values, df.phot_g_mean_mag.values
+    R = np.hypot(d * np.cos(br) * np.cos(lr) - 8.122, d * np.cos(br) * np.sin(lr))
+    ratio_obs = df.parallax.values / df.parallax_error.values
+    R_edges = np.array([0, 2, 4, 6, 8, 10, 12, 16])
+    iR = np.digitize(R, R_edges) - 1
+    inR = (iR >= 0) & (iR < len(R_edges) - 1)
+    # (b) edge density: expected counts at catalogue ratio 4-5 and 5-6 given the true parallax 1/d
+    def band_prob(plx, lo, hi):
+        n_g = sf["plx_logsig"].shape[1]
+        ig = np.clip(np.floor((G - fsf.G_LO) / fsf.DG).astype(int), 0, n_g - 1)
+        r = np.clip(np.digitize(G, sf["plx_g_ranges"]) - 1, 0, len(sf["plx_g_ranges"]) - 2)
+        sig = 10**(sf["plx_logsig"][ipix, ig][:, None] + sf["plx_q"][r, sf["pix_zone"][ipix]])
+        f = sf_utils.plx_inflation(G)[:, None]
+        from scipy.special import ndtr
+        return (ndtr((hi * sig - plx[:, None]) / (f * sig)) - ndtr((lo * sig - plx[:, None]) / (f * sig))).mean(axis = 1)
+    plx_true = 1 / d
+    p45, p56 = band_prob(plx_true, 4, 5), band_prob(plx_true, 5, 6)
+    r_old = plx_true / old_plx_err(G)
+    rows = []
+    for j in range(len(R_edges) - 1):
+        m = iR == j
+        obs = np.sum(m & (ratio_obs >= 4) & (ratio_obs < 5)) / max(np.sum(m & (ratio_obs >= 5) & (ratio_obs < 6)), 1)
+        new = p45[m].sum() / max(p56[m].sum(), 1e-9)
+        old = np.sum(m & (r_old >= 4) & (r_old < 5)) / max(np.sum(m & (r_old >= 5) & (r_old < 6)), 1)
+        rows.append((R_edges[j], R_edges[j + 1], obs, new, old, m.sum()))
+    out["edge_density"] = [(int(a), int(b), round(o, 2), round(nw, 2), round(od, 2)) for a, b, o, nw, od, n in rows]
+
+    # (c) impact at orbit-like positions along each line of sight
+    BPG = (df.phot_bp_mean_mag - df.phot_g_mean_mag).values
+    num, den = np.zeros(len(R_edges) - 1), np.zeros(len(R_edges) - 1)
+    for u in np.linspace(-0.3, 0.3, 7):
+        dd = d * (1 + u); GG = G + 5 * np.log10(1 + u)
+        mag = (GG < 16) & (GG + BPG < 16.5)
+        p_new = mag * sf_utils.plx_pass_prob(sf, ipix, GG, 1 / dd)
+        p_old = mag * (1 / dd / old_plx_err(GG) > 4)
+        num += np.bincount(iR[inR], p_new[inR], len(R_edges) - 1); den += np.bincount(iR[inR], p_old[inR], len(R_edges) - 1)
+    out["P_new_over_P_old_by_R"] = [(int(R_edges[j]), int(R_edges[j + 1]), round(num[j] / max(den[j], 1e-9), 3)) for j in range(len(R_edges) - 1)]
+
+    fig, ax = plt.subplots(1, 3, figsize = (16, 4.2))
+    names = list(REGIONS)
+    for k, (name, r) in enumerate(cover):
+        ax[0].plot(fsf.PLX_QUANTILES, cover[(name, r)][1], "o-", ms = 3, color = f"C{names.index(name)}", alpha = 0.8,
+                   label = name if r == 0 else None)
+    ax[0].plot([0, 1], [0, 1], color = "0.5", lw = 1)
+    ax[0].set(xlabel = "model quantile (half A)", ylabel = "fraction of half-B stars below it", title = "Catalogue parallax_error model: held-out coverage")
+    ax[0].legend(fontsize = 7, frameon = False)
+    xm = 0.5 * (R_edges[1:] + R_edges[:-1])
+    ax[1].plot(xm, [r[2] for r in rows], "ko-", label = "observed")
+    ax[1].plot(xm, [r[3] for r in rows], "o-", color = "C0", label = "new: probabilistic cut")
+    ax[1].plot(xm, [r[4] for r in rows], "s--", color = "C3", label = "old: hard step, formula error")
+    ax[1].set(xlabel = "Galactocentric R [kpc]", ylabel = "stars at parallax/error 4-5 / 5-6", title = "Edge density (distance as truth)")
+    ax[1].legend(fontsize = 8, frameon = False)
+    ax[2].plot(xm, num / np.maximum(den, 1e-9), "o-", color = "C0"); ax[2].axhline(1, color = "0.5", lw = 1)
+    ax[2].set(xlabel = "Galactocentric R [kpc]", ylabel = "P(pass) new / old", title = "Impact at orbit-like positions (masses scale by old / new)")
+    plt.tight_layout(); plt.savefig(f"{PLOT_DIR}/10_parallax.png", dpi = 150); plt.close()
+    return out
+
 if __name__ == "__main__":
     sample_path = sys.argv[1] if len(sys.argv) > 1 else "data/gaia_data/clean_table.parquet"
     table_path = sys.argv[2] if len(sys.argv) > 2 else fsf.AB_TABLE
@@ -476,3 +578,4 @@ if __name__ == "__main__":
     sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab)
     print("real stars:", real_stars(sample_path, sf_best))
     print("abundance vs metallicity:", abundance_metallicity(table_path, choice_ab))
+    print("parallax cut:", parallax_checks(table_path))

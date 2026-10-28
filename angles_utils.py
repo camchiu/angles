@@ -289,30 +289,18 @@ XP_RV_SF = sf_utils.load_sf("data/selection_function/xp_rv_sf.npz")
 def get_xp_sf(l, b, G_obs, RP_obs, ipix = None, mh_bin = None):
     return sf_utils.sf_lookup(XP_RV_SF, l, b, G_obs, G_obs - RP_obs, ipix = ipix, mh = mh_bin)
 
-# parallax / error from G_obs (via https://gea.esac.esa.int/archive/documentation/GEDR3/Data_processing/chap_simulated/sec_cu2GOG/ssec_cu2errmod.html)
-def G_to_plxerr(G):
-    t1 = np.repeat(10 ** (0.4 * (12-15)), len(G))
-    t2 = 10 ** (0.4 * (G - 15))
-    
-    z = np.max(np.array([t1, t2]), axis = 0)
-    
-    return 1e-3 * np.sqrt((40 + 800 * z + 30 * z**2))
-
-# Gaia selection function
-def gaia_sf(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, BP_lim = 16.5):
-    plx = 1 / dist_kpc
-    plx_over_err = plx / G_to_plxerr(G_obs)
-
+# Gaia selection function: the deterministic sample cuts times the probability of passing the parallax cut
+# (catalogue parallax / parallax_error > 4), which depends on the measured catalogue errors at (ipix, G)
+def gaia_sf(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, ipix, BP_lim = 16.5):
     sel_mask = ((G_obs < 16) & 
                 (BP_obs < BP_lim) & 
-                (plx_over_err > 4) & 
                 (Teff < 5200) & 
                 (logg < 3.5) & 
                 (W1_abs > -0.3 - 0.006 * (5500 - Teff)) & 
                 (W1_abs > -0.01 * (5300 - Teff)) & 
                 (G_obs - W2_obs < 0.2 + 0.77 * (BP_obs - W1_obs)))
-    
-    return sel_mask
+
+    return sel_mask * sf_utils.plx_pass_prob(XP_RV_SF, ipix, G_obs, 1 / dist_kpc)
 
 def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([]), mh_bin = None):
     l = X_EEP_weight[:, 0]
@@ -353,11 +341,18 @@ def selection_function(X_EEP_weight, iso, return_ext = False, E = np.array([]), 
     W2_obs = W2_abs + dm + A_W2
 
     # get selection function
+    # selection-function healpixel: column 6 from get_pos_eep, or computed for older callers
+    ipix_all = np.zeros(len(l), dtype = int)
+    if X_EEP_weight.shape[1] > 6:
+        ipix_all = X_EEP_weight[:, 6].astype(int)
+    elif pre_sf.any():
+        ipix_all[pre_sf] = sf_utils.sf_pixels(XP_RV_SF, l[pre_sf], b[pre_sf])
+
     sf1, sf2 = np.zeros(len(l)), np.zeros(len(l))
-    sf1[pre_sf] = gaia_sf(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf])        
-    sel = pre_sf & (sf1 > 0)
-    ipix = X_EEP_weight[sel, 6].astype(int) if X_EEP_weight.shape[1] > 6 else None # column 6 from get_pos_eep
-    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix, mh_bin = mh_bin)
+    sf1[pre_sf] = gaia_sf(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf],
+                          ipix_all[pre_sf])
+    sel = pre_sf & (sf1 > 1e-6)
+    sf2[sel] = get_xp_sf(l[sel], b[sel], G_obs[sel], RP_obs[sel], ipix = ipix_all[sel], mh_bin = mh_bin)
 
     # problematic stars
     if np.mean(mh) <= -1:

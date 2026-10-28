@@ -103,18 +103,22 @@ def chunk_query(chunk):
     """
 
 def download_counts(max_tries = 5):
+    download_chunks(chunk_query, COUNTS_DIR, max_tries)
+
+def download_chunks(query, out_dir, max_tries = 5):
+    # run query(chunk) for every sky chunk, caching each result; reruns resume from the cached chunks
     from astroquery.gaia import Gaia
-    os.makedirs(COUNTS_DIR, exist_ok = True)
+    os.makedirs(out_dir, exist_ok = True)
     n_chunks = 12 * 4**CHUNK_LEVEL
 
     for chunk in range(n_chunks):
-        path = f"{COUNTS_DIR}/chunk_{chunk:03d}.csv"
+        path = f"{out_dir}/chunk_{chunk:03d}.csv"
         if os.path.exists(path):
             continue
 
         for attempt in range(max_tries):
             try:
-                df = Gaia.launch_job_async(chunk_query(chunk)).get_results().to_pandas()
+                df = Gaia.launch_job_async(query(chunk)).get_results().to_pandas()
                 df.to_csv(path + ".tmp", index = False)
                 os.replace(path + ".tmp", path) # only complete chunks are ever cached
                 print(f"chunk {chunk + 1}/{n_chunks}: {len(df)} bins, {df['n'].sum()} sources", flush = True)
@@ -124,6 +128,104 @@ def download_counts(max_tries = 5):
                 time.sleep(30 * (attempt + 1))
         else:
             raise RuntimeError(f"chunk {chunk} failed {max_tries} times; rerun to resume from the cached chunks")
+
+# ------------------------------------------------------------------------------------------------ parallax errors
+# The sample requires (zero-point-corrected catalogue parallax) / parallax_error > 4 (inherited from A23 Table 2,
+# whose parallaxes are already Lindegren-corrected). The model applies it probabilistically (sf_utils.plx_pass_prob)
+# with the catalogue parallax_error measured here: its median per (healpixel, G), with the star-to-star scatter
+# kept as quantiles. Measured on the parent population (XP + RV, no parallax condition), since the sample's own
+# errors are biased small near the cut.
+PLX_COUNTS_DIR = f"{OUT_DIR}/plx_counts"
+LS_LO, LS_HI, DLS = -2.5, 0.5, 0.02                     # log10(parallax_error / mas) histogram grid
+N_LS = int(round((LS_HI - LS_LO) / DLS))
+PLX_G_RANGES = np.array([6.0, 13.0, 15.0, 16.5])        # G ranges with their own sky term (crowding hits faint stars)
+PLX_QUANTILES = np.array([0.1, 0.3, 0.5, 0.7, 0.9])     # equal-weight quadrature of the scatter about the sky median,
+                                                        # per G range and sky zone (pixel_zones)
+PLX_ALPHA = 50.0                                        # pseudo-stars for shrinking a pixel's sky term to its parent
+
+def plx_chunk_query(chunk):
+    span = 4**(12 - CHUNK_LEVEL) * 2**35
+    return f"""
+    SELECT to_integer(GAIA_HEALPIX_INDEX({HP_LEVEL}, source_id)) AS ipix,
+           to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
+           to_integer(FLOOR((LOG10(parallax_error) - ({LS_LO})) / {DLS})) AS isig,
+           to_integer(MOD(random_index, 2)) AS half,
+           COUNT(*) AS n
+    FROM gaiadr3.gaia_source
+    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+      AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI} AND phot_bp_mean_mag < 16.5
+      AND g_rp > 0.5 AND g_rp < 2.5 AND has_xp_continuous = 'True' AND radial_velocity IS NOT NULL
+      AND parallax_error > 0
+    GROUP BY ipix, ig, isig, half
+    """
+
+def download_plx_counts(max_tries = 5):
+    download_chunks(plx_chunk_query, PLX_COUNTS_DIR, max_tries)
+
+def load_plx_counts():
+    # returns counts with shape (2 halves, N_PIX, N_G, N_LS)
+    n_chunks = 12 * 4**CHUNK_LEVEL
+    missing = [cc for cc in range(n_chunks) if not os.path.exists(f"{PLX_COUNTS_DIR}/chunk_{cc:03d}.csv")]
+    if missing:
+        raise RuntimeError(f"{len(missing)} parallax-error chunks missing (e.g. {missing[:5]}); run download_plx_counts()")
+    df = pd.concat([pd.read_csv(f"{PLX_COUNTS_DIR}/chunk_{cc:03d}.csv") for cc in range(n_chunks)], ignore_index = True)
+    df = df[(df["ig"] >= 0) & (df["ig"] < N_G) & (df["isig"] >= 0) & (df["isig"] < N_LS)]
+    h = np.zeros((2, N_PIX, N_G, N_LS), dtype = np.float32)
+    np.add.at(h, (df["half"].values, df["ipix"].values, df["ig"].values, df["isig"].values), df["n"].values)
+    return h
+
+def _weighted_median_bin(hist):
+    # index of the median bin along the last axis (-1 where the histogram is empty)
+    tot = hist.sum(axis = -1)
+    cum = np.cumsum(hist, axis = -1)
+    idx = np.argmax(cum >= 0.5 * tot[..., None], axis = -1)
+    return np.where(tot > 0, idx, -1), tot
+
+def plx_sigma_model(h, zones = None):
+    # h: (N_PIX, N_G, N_LS) histogram of log10(parallax_error). Model
+    #     log10 sigma = m(G) + delta(pixel, G range) + residual
+    # m(G): all-sky median per 0.1 mag G bin. delta: count-weighted mean offset of the pixel's (pixel, G) medians from
+    # m(G) within each G range, shrunk towards the parent pixel (PLX_ALPHA pseudo-stars) up the nested sky; it carries
+    # the scanning law and crowding. residual: what is left, kept as PLX_QUANTILES per G range and sky zone (the
+    # shape of the scatter differs between, e.g., high latitude and crowded inner fields).
+    ls_mid = LS_LO + DLS * (np.arange(N_LS) + 0.5)
+    g_mid = 0.5 * (g_edges[1:] + g_edges[:-1])
+    rg = np.clip(np.digitize(g_mid, PLX_G_RANGES) - 1, 0, len(PLX_G_RANGES) - 2)
+    n_r = len(PLX_G_RANGES) - 1
+
+    im, tot = _weighted_median_bin(h.sum(axis = 0))
+    ok = im >= 0
+    m = np.interp(g_mid, g_mid[ok], ls_mid[im[ok]])                       # G bins without sources: nearest value
+
+    imp, n_pg = _weighted_median_bin(h)
+    resid = np.where(imp >= 0, ls_mid[np.maximum(imp, 0)] - m[None, :], 0.)
+    n_lev = np.stack([n_pg[:, rg == r].sum(axis = 1) for r in range(n_r)], axis = 1)               # (N_PIX, n_r)
+    s_lev = np.stack([(n_pg * resid)[:, rg == r].sum(axis = 1) for r in range(n_r)], axis = 1)
+    n_levels, s_levels = [n_lev], [s_lev]
+    for __ in range(HP_LEVEL):
+        n_levels.append(n_levels[-1].reshape(-1, 4, n_r).sum(axis = 1))
+        s_levels.append(s_levels[-1].reshape(-1, 4, n_r).sum(axis = 1))
+    n_levels, s_levels = n_levels[::-1], s_levels[::-1]
+    delta = np.zeros((12, n_r))                                           # all-sky offset is 0 by construction
+    for lev in range(HP_LEVEL + 1):
+        parent = delta if lev == 0 else np.repeat(delta, 4, axis = 0)
+        delta = (s_levels[lev] + PLX_ALPHA * parent) / (n_levels[lev] + PLX_ALPHA)
+    logsig_med = m[None, :] + delta[:, rg]                                # (N_PIX, N_G)
+
+    # residual quantiles per (G range, sky zone), from the histograms shifted by each cell's model median
+    zones = pixel_zones() if zones is None else zones
+    n_z = N_ZONES
+    shift = np.rint((logsig_med - ls_mid[0]) / DLS).astype(int)
+    res_idx = np.arange(N_LS)[None, None, :] - shift[..., None] + N_LS    # 0 .. 2 N_LS
+    nb = 2 * N_LS + 1
+    flat = ((rg[None, :, None] * n_z + zones[:, None, None]) * nb + res_idx).ravel()
+    R = np.bincount(flat, h.ravel().astype(np.float64), n_r * n_z * nb).reshape(n_r, n_z, nb)
+    res_mid = (np.arange(nb) - N_LS) * DLS
+    R_all = R.sum(axis = 1, keepdims = True)                              # G-range total, for empty zones
+    R = np.where(R.sum(axis = 2, keepdims = True) > 1000, R, R_all)
+    cum = np.cumsum(R, axis = 2) / np.maximum(R.sum(axis = 2, keepdims = True), 1)   # fraction below each bin's upper edge
+    q = np.array([[np.interp(PLX_QUANTILES, cum[r, z], res_mid + DLS / 2) for z in range(n_z)] for r in range(n_r)])
+    return logsig_med.astype(np.float32), q                               # q: (n G ranges, n zones, n quantiles)
 
 def load_counts():
     # returns n, k with shape (2 halves, N_PIX, N_G, N_C)
@@ -328,9 +430,12 @@ def build_sf(table_path = AB_TABLE):
     ab_rho = abundance_rho(stars, sf_ab, zones = zones)
     print("abundance completeness vs [M/H]: AspGap - XGBoost offsets per bin", np.round(stars["mh_offset"], 3),
           "; rho range", np.round(ab_rho.min(), 3), "-", np.round(ab_rho.max(), 3))
+    plx_logsig, plx_q = plx_sigma_model(load_plx_counts().sum(axis = 0))
+    print("parallax errors: residual quantiles (dex) per G range", np.round(plx_q, 3))
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
                         ab_rho = ab_rho, mh_ab_edges = MH_AB_EDGES, g_ab_edges = G_AB_EDGES, pix_zone = zones.astype(np.int16),
                         mh_offset = stars["mh_offset"],
+                        plx_logsig = plx_logsig, plx_q = plx_q, plx_g_ranges = PLX_G_RANGES,
                         n = n.sum(axis = 0), k = k.sum(axis = 0), n_ab = n_ab.sum(axis = 0), k_ab = k_ab.sum(axis = 0),
                         g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL, nest = True, frame = "icrs",
                         sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, alpha = ALPHA, g_switch = G_SWITCH,
@@ -342,4 +447,5 @@ def build_sf(table_path = AB_TABLE):
 
 if __name__ == "__main__":
     download_counts()
+    download_plx_counts()
     build_sf()
