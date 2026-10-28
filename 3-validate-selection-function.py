@@ -1,6 +1,6 @@
 # Validate the selection function from 3-format-selection-function.py and choose its smoothing.
 #
-# Both factors are built from one random half of their counts and tested on the other half, so the tests are
+# All factors are built from one random half of their counts and tested on the other half, so the tests are
 # out-of-sample (Gaia halves: MOD(random_index, 2); A23 table halves: seeded random split):
 #   1. smoothing choice: held-out binomial log-likelihood over a grid of settings per factor (GRIDS),
 #      among settings whose held-out pulls show no coherent per-pixel bias (std < 1.15 in every region) and, for
@@ -60,7 +60,8 @@ c_mid = 0.5 * (fsf.c_edges[1:] + fsf.c_edges[:-1])
 # tests are scored where the model actually queries the map: G < 16 (model cut) and giant colours incl. reddening
 DOMAIN = (g_mid[:, None] < 16) & (c_mid[None, :] > 0.3) & (c_mid[None, :] < 3.0)
 
-FACTORS = {"xprv": "XP + RV factor (Gaia archive)", "ab": "abundance factor (A23 + AspGap)"}
+FACTORS = {"xprv": "XP + RV factor (Gaia archive)", "ab": "abundance factor (A23 + AspGap)",
+           "a23": "A23 inclusion factor (CatWISE match)"}
 
 # Galactic regions, assigned by healpixel centre
 nside = 2**fsf.HP_LEVEL
@@ -78,11 +79,12 @@ def loglike(sf, n, k, mask):
     ll = k * np.log(p) + (n - k) * np.log(1 - p)
     return ll[:, mask].sum()
 
-EMPTY_AB = None # global abundance completeness, set from the counts in __main__
+EMPTY = {} # global abundance completeness and A23 inclusion ("ab", "a23"), set from the counts in __main__
 
 # smoothing grids searched per factor; axes are (panel, rows, columns) of the choice figure
 GRIDS = {"xprv": [("alpha", [1, 3, 10]), ("sigma_plateau", [0, 1, 2, 3]), ("sigma_tail", [0, 0.5, 1])],
-         "ab":   [("alpha", [1, 3, 10, 30, 100]), ("sigma_g", [0, 0.5, 1, 1.5, 2, 3, 4, 6]), ("sigma_c", [0, 0.5, 1, 2, 3])]}
+         "ab":   [("alpha", [1, 3, 10, 30, 100]), ("sigma_g", [0, 0.5, 1, 1.5, 2, 3, 4, 6]), ("sigma_c", [0, 0.5, 1, 2, 3])],
+         "a23":  [("alpha", [1, 3, 10, 30]), ("sigma_g", [0, 1, 2, 3, 4]), ("sigma_c", [0, 0.5, 1, 2])]}
 LABELS = {"alpha": r"$\alpha$", "sigma_plateau": r"$\sigma_{G}$ on the plateau [bins]", "sigma_tail": r"$\sigma_{G}$ after the monotone fit [bins]",
           "sigma_g": r"$\sigma_G$ [bins of 0.1 mag]", "sigma_c": r"$\sigma_{G-RP}$ [bins of 0.1 mag]"}
 
@@ -90,7 +92,7 @@ def smooth(n, k, choice, tag):
     # build one factor with the given settings, exactly as 3-format-selection-function.py does
     if tag == "xprv":
         return fsf.xprv_factor(n, k, choice["sigma_plateau"], choice["sigma_tail"], choice["alpha"])
-    return fsf.smooth_sf(n, k, choice["sigma_g"], choice["sigma_c"], choice["alpha"], empty = EMPTY_AB)
+    return fsf.smooth_sf(n, k, choice["sigma_g"], choice["sigma_c"], choice["alpha"], empty = EMPTY[tag])
 
 # ---------------------------------------------------------------- 1. smoothing choice by held-out likelihood
 LOW_S = (0.02, 0.3)    # where 1/S mass weights are large (shown in the calibration zoom)
@@ -299,23 +301,26 @@ def injection(n, k, choice, seed = 1):
     return out
 
 # ---------------------------------------------------------------- maps and curves for the report
-def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab):
+def maps_and_curves(n, k, n_ab, k_ab, n_a23, k_a23, choice, choice_ab, choice_a23):
     sf_x = smooth(n.sum(axis = 0), k.sum(axis = 0), choice, "xprv")
     sf_ab = smooth(n_ab.sum(axis = 0), k_ab.sum(axis = 0), choice_ab, "ab")
+    sf_a23 = smooth(n_a23.sum(axis = 0), k_a23.sum(axis = 0), choice_a23, "a23")
     # raw fraction only where a bin holds >= 20 sources (grey elsewhere): at high latitude a 0.1 x 0.1 mag bin often
     # holds a single source, and the smoothed map relies on the sky shrinkage there
     raw = np.where(n.sum(axis = 0) >= 20, k.sum(axis = 0) / np.maximum(n.sum(axis = 0), 1), hp.UNSEEN)
     refs = [(13.0, 1.0, "G=13.0, G-RP=1.0"), (15.0, 1.0, "G=15.0, G-RP=1.0"), (15.5, 1.6, "G=15.5, G-RP=1.6 (reddened)")]
-    fig = plt.figure(figsize = (16, 9))
+    fig = plt.figure(figsize = (20, 9))
     for ii, (G, c, lab) in enumerate(refs):
         ig, ic = np.searchsorted(fsf.g_edges, G) - 1, np.searchsorted(fsf.c_edges, c) - 1
-        hp.mollview(raw[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 1),
+        hp.mollview(raw[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 1),
                     title = f"raw k/n, bins with >= 20 sources\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_x[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 2),
+        hp.mollview(sf_x[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 2),
                     title = f"smoothed XP+RV factor\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 3),
+        hp.mollview(sf_a23[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 3),
+                    title = f"A23 inclusion factor\n{lab}", cbar = ii == 2)
+        hp.mollview(sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 4),
                     title = f"abundance factor\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_x[:, ig, ic] * sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 4),
+        hp.mollview(sf_x[:, ig, ic] * sf_a23[:, ig, ic] * sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 5),
                     title = f"total S\n{lab}", cbar = ii == 2)
     plt.savefig(f"{PLOT_DIR}/5_sky_maps.png", dpi = 150, bbox_inches = "tight")
     plt.close()
@@ -323,11 +328,13 @@ def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab):
     # S vs G at representative sky positions: line = built from half A, points = held-out half B
     sf_a = smooth(n[0], k[0], choice, "xprv")
     sf_ab_a = smooth(n_ab[0], k_ab[0], choice_ab, "ab")
+    sf_a23_a = smooth(n_a23[0], k_a23[0], choice_a23, "a23")
     places = [("north Galactic pole", 0, 88), ("anticentre plane", 180, 1), ("inner disk", 25, 2), ("bulge window", 1, -6)]
-    fig, axes = plt.subplots(2, 4, figsize = (16, 7.5), sharey = True, sharex = True)
+    fig, axes = plt.subplots(3, 4, figsize = (16, 11), sharey = True, sharex = True)
     for col, (name, l, b) in enumerate(places):
         ip = sf_utils.sf_pixels({"nside": nside}, l, b)[0]
-        for row, (nn, kk, ss, what) in enumerate([(n, k, sf_a, "XP+RV factor"), (n_ab, k_ab, sf_ab_a, "abundance factor")]):
+        for row, (nn, kk, ss, what) in enumerate([(n, k, sf_a, "XP+RV factor"), (n_a23, k_a23, sf_a23_a, "A23 inclusion factor"),
+                                                   (n_ab, k_ab, sf_ab_a, "abundance factor")]):
             ax = axes[row, col]
             for c, colr in zip([0.8, 1.2, 1.8, 2.4], ["C0", "C1", "C2", "C3"]):
                 ic = np.searchsorted(fsf.c_edges, c) - 1
@@ -339,14 +346,14 @@ def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab):
             ax.set(xlim = (8, 16.5), ylim = (-0.02, 1.05))
             if row == 0:
                 ax.set_title(f"{name} (l={l}, b={b})")
-            if row == 1:
+            if row == 2:
                 ax.set_xlabel("G")
             if col == 0:
                 ax.set_ylabel(f"{what}\nline: half A, points: half B")
     axes[0, 0].legend(fontsize = 8, frameon = False, loc = "lower left")
     plt.savefig(f"{PLOT_DIR}/6_curves.png", dpi = 150, bbox_inches = "tight")
     plt.close()
-    return sf_x * sf_ab
+    return sf_x * sf_a23 * sf_ab
 
 # ---------------------------------------------------------------- 5. real stars vs the previous BP-only SF
 def old_bp_sf():
@@ -561,23 +568,29 @@ if __name__ == "__main__":
     table_path = sys.argv[2] if len(sys.argv) > 2 else fsf.AB_TABLE
     n, k = fsf.load_counts()
     n_ab, k_ab = fsf.load_abundance_counts()
-    EMPTY_AB = k_ab.sum() / n_ab.sum()
+    n_a23, k_a23 = fsf.a23_counts()
+    EMPTY.update(ab = k_ab.sum() / n_ab.sum(), a23 = k_a23.sum() / n_a23.sum())
 
     choice, gain = choose_smoothing(n, k, "xprv", check_edge = True)
     choice_ab, gain_ab = choose_smoothing(n_ab, k_ab, "ab", check_edge = False)
+    choice_a23, gain_a23 = choose_smoothing(n_a23, k_a23, "a23", check_edge = False)
     configured = (dict(alpha = fsf.ALPHA, sigma_plateau = fsf.SIGMA_PLATEAU, sigma_tail = fsf.SIGMA_TAIL),
-                  dict(alpha = fsf.ALPHA_AB, sigma_g = fsf.SIGMA_G_AB, sigma_c = fsf.SIGMA_C_AB))
+                  dict(alpha = fsf.ALPHA_AB, sigma_g = fsf.SIGMA_G_AB, sigma_c = fsf.SIGMA_C_AB),
+                  dict(alpha = fsf.ALPHA_A23, sigma_g = fsf.SIGMA_G_A23, sigma_c = fsf.SIGMA_C_A23))
     print("chosen smoothing, XP+RV:", choice, f"(held-out gain {gain * 1e3:.2f}e-3 per source); configured:", configured[0])
     print("chosen smoothing, abundance:", choice_ab, f"(held-out gain {gain_ab * 1e3:.2f}e-3 per source); configured:", configured[1])
-    if (choice, choice_ab) != configured:
+    print("chosen smoothing, A23 inclusion:", choice_a23, f"(held-out gain {gain_a23 * 1e3:.2f}e-3 per source); configured:", configured[2])
+    if (choice, choice_ab, choice_a23) != configured:
         print("WARNING: held-out optimum differs from the settings in 3-format-selection-function.py")
 
     print("calibration XP+RV:", calibration(n, k, choice, "xprv"))
     print("calibration abundance:", calibration(n_ab, k_ab, choice_ab, "ab"))
+    print("calibration A23 inclusion:", calibration(n_a23, k_a23, choice_a23, "a23"))
     print("pull std XP+RV:", pulls(n, k, choice, "xprv"))
     print("pull std abundance:", pulls(n_ab, k_ab, choice_ab, "ab"))
+    print("pull std A23 inclusion:", pulls(n_a23, k_a23, choice_a23, "a23"))
     print("injection:", injection(n, k, choice))
-    sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab)
+    sf_best = maps_and_curves(n, k, n_ab, k_ab, n_a23, k_a23, choice, choice_ab, choice_a23)
     print("real stars:", real_stars(sample_path, sf_best))
     print("abundance vs metallicity:", abundance_metallicity(table_path, choice_ab))
     print("parallax cut:", parallax_checks(table_path))

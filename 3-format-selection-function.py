@@ -1,24 +1,29 @@
-# Build the selection function used by the model (angles_utils.get_xp_sf), the product of two measured factors:
+# Build the selection function used by the model (angles_utils.get_xp_sf), the product of three measured factors:
 #
-#     S(pixel, G, G-RP) = S_xprv * S_ab
+#     S(pixel, G, G-RP) = S_xprv * S_a23 * S_ab
 #     S_xprv = P(has_xp_continuous and radial_velocity is not null | Gaia source with G, G-RP, pixel)
+#     S_a23  = P(in A23 Table 1, i.e. has a CatWISE counterpart | XP and RV, G, G-RP, pixel)
 #     S_ab   = P(AspGap [M/H] and [alpha/M] both available | A23 Table 2 giant with RV and BP < 16.5, G, G-RP, pixel)
 #
 # Conditioning on G and G-RP (rather than BP alone) follows the RVS selection, which is set by G_RVS and therefore
-# by both magnitude and colour (Castro-Ginard et al. 2023). S_ab is the abundance-catalogue completeness: the
-# sample requires finite [M/H] and [alpha/M] (2-format-data.py), and about 14% of otherwise-selected giants lack
-# them, more in the plane and at faint G. The deterministic sample cuts (BP < 16.5, parallax, Teff, logg, W1) are
-# applied separately in angles_utils.gaia_sf, so they are NOT folded in here. Not included: the completeness of the
-# CatWISE crossmatch that A23 Table 2 requires (it cannot be measured from Table 2 itself).
+# by both magnitude and colour (Castro-Ginard et al. 2023). S_a23 is the CatWISE crossmatch completeness that A23
+# Table 1 (and hence the sample) requires; it is low in the crowded midplane and bulge. S_ab is the
+# abundance-catalogue completeness: the sample requires finite [M/H] and [alpha/M] (2-format-data.py), which a few
+# per cent of otherwise-selected giants lack, more in the plane and at faint G. S_ab also gets a metallicity
+# correction rho([M/H] | G range, sky zone) (abundance_rho), applied in the model per metallicity bin. The file
+# further holds the catalogue parallax-error model for the probabilistic parallax cut (plx_sigma_model). The
+# deterministic sample cuts (BP < 16.5, Teff, logg, W1) are applied separately in angles_utils.gaia_sf, so they
+# are NOT folded in here.
 #
 # Steps:
-#   1. download binned Gaia counts (n sources, k with XP and RV) from the archive, in sky chunks, cached to disk;
+#   1. download binned Gaia counts (n sources, k with XP and RV) and parallax-error histograms from the archive,
+#      and the XP + RV sources one per row (matched to A23 Table 1 locally), in sky chunks, cached to disk;
 #      bin the A23 + AspGap table (n giants with RV and BP < 16.5, k with abundances) on the same grid
 #   2. shrink sparse healpixels towards their parent pixel (hierarchical, nested), and smooth along G: for the
 #      XP+RV factor with plateau smoothing plus a tested monotone fit through the RVS cutoff (xprv_factor), for
 #      the abundance factor with a Gaussian kernel on k and n (smooth_sf), so that each factor stays well defined
 #      and low-noise everywhere without blurring the cutoff
-#   3. save S, both factors, the raw counts and all settings to data/selection_function/xp_rv_sf.npz
+#   3. save S, the factors, the raw counts and all settings to data/selection_function/xp_rv_sf.npz
 #
 # The smoothing widths and shrinkage strengths were chosen by held-out likelihood on independent random halves
 # (MOD(random_index, 2) for Gaia; a seeded random split for the A23 table); see 3-validate-selection-function.py,
@@ -37,6 +42,10 @@ COUNTS_DIR = f"{OUT_DIR}/counts"
 SF_FILE    = f"{OUT_DIR}/xp_rv_sf.npz"
 AB_TABLE   = "data/gaia_data/combined_full_table.parquet" # A23 Table 2 + AspGap, written by 2-format-data.py
 AB_COUNTS  = f"{OUT_DIR}/abundance_counts.npz"
+A23_TABLE1 = "data/gaia_data/table_1_catwise.fits.gz"    # A23 Table 1 (all XP sources with CatWISE photometry, Zenodo)
+A23_IDS    = f"{OUT_DIR}/a23_table1_ids.npy"            # its source_ids, sorted (cached; Table 1 is read only once)
+A23_PARENT_DIR = f"{OUT_DIR}/a23_parent"                 # XP + RV giants-colour sources, one row each
+A23_COUNTS = f"{OUT_DIR}/a23_counts.npz"
 
 HP_LEVEL    = 4                  # healpix level of the map (nside = 16), nested ordering, ICRS (as GAIA_HEALPIX_INDEX)
 CHUNK_LEVEL = 2                  # download in 192 sky chunks (level-2 pixels) to keep each archive job small
@@ -62,6 +71,11 @@ P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rej
 SIGMA_G_AB = 2
 SIGMA_C_AB = 0
 ALPHA_AB   = 3
+
+# A23-inclusion (CatWISE) factor, same smoother as the abundance factor; chosen by 3-validate-selection-function.py
+SIGMA_G_A23 = 2
+SIGMA_C_A23 = 0
+ALPHA_A23   = 3
 # metallicity dependence of the abundance factor: S_ab(pixel, G, G-RP) x rho([M/H] | G range, sky zone).
 # At fixed (pixel, G, G-RP), AspGap completeness depends on metallicity in the Galactic plane (held out: -13% to +5%
 # at |b| < 3 deg; flat at |b| > 10 deg), and the model works per [M/H] bin. rho is measured in coarse cells, with
@@ -110,7 +124,9 @@ def fetch_range(query, lo, hi, max_tries = 5):
     # run query(lo, hi) on a source_id range (a nested healpix pixel); if the result hits the archive's row cap,
     # split the pixel into its 4 children and concatenate. Callers sum rows (np.add.at) or keep one row per source,
     # so concatenated pieces are equivalent to one complete result.
+    import socket
     from astroquery.gaia import Gaia
+    socket.setdefaulttimeout(600) # a connection dropped mid-job would otherwise hang forever instead of retrying
     for attempt in range(max_tries):
         try:
             df = Gaia.launch_job_async(query(lo, hi)).get_results().to_pandas()
@@ -302,6 +318,89 @@ def load_abundance_counts():
     f = np.load(AB_COUNTS)
     return f["n"], f["k"]
 
+# ------------------------------------------------------------------------------------- A23 (CatWISE) inclusion
+# A23 Table 1 holds only XP sources with a CatWISE match (their W1, W2 enter the abundance inference), and Table 2
+# (the sample) is drawn from it. A source with XP and RV can therefore still be missing because CatWISE has no
+# counterpart: blended or confused in the crowded midplane and bulge, or too bright. This factor is
+# P(in A23 Table 1 | XP and RV, pixel, G, G-RP), measured exactly by matching the source_ids of the XP + RV parent
+# (downloaded per source) against Table 1. The A23 cuts on Table 1 -> Table 2 (Teff, logg, parallax, W1) are the
+# model's own deterministic cuts (angles_utils.gaia_sf), and the abundance factor starts from Table 2.
+
+def a23_parent_query(lo, hi):
+    return f"""
+    SELECT source_id, phot_g_mean_mag AS g, g_rp, to_integer(MOD(random_index, 2)) AS half
+    FROM gaiadr3.gaia_source
+    WHERE source_id >= {lo} AND source_id < {hi}
+      AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI} AND phot_bp_mean_mag < 16.5
+      AND g_rp > 0.3 AND g_rp < 3.0 AND has_xp_continuous = 'True' AND radial_velocity IS NOT NULL
+    """
+
+def download_a23_parent(max_tries = 5):
+    download_chunks(a23_parent_query, A23_PARENT_DIR, max_tries)
+
+def a23_table1_ids(path = A23_TABLE1):
+    # sorted source_ids of A23 Table 1 (~175M rows). Only the first column is read, straight from the binary table,
+    # since loading the whole table would need tens of GB.
+    if os.path.exists(A23_IDS):
+        return np.load(A23_IDS)
+    import gzip
+    from astropy.io import fits
+    with (gzip.open(path, "rb") if path.endswith(".gz") else open(path, "rb")) as fh:
+        fits.Header.fromfile(fh)
+        h = fits.Header.fromfile(fh)
+        if not (h["XTENSION"] == "BINTABLE" and h["TTYPE1"].lower() == "source_id" and h["TFORM1"].strip() == "K"):
+            raise ValueError(f"{path}: expected source_id (int64) as the first column of the first extension")
+        dt = np.dtype([("source_id", ">i8"), ("rest", f"V{h['NAXIS1'] - 8}")])
+        step, parts = 5_000_000, []
+        for start in range(0, h["NAXIS2"], step):
+            rows = min(step, h["NAXIS2"] - start)
+            parts.append(np.frombuffer(fh.read(h["NAXIS1"] * rows), dtype = dt)["source_id"].astype(np.int64))
+    ids = np.sort(np.concatenate(parts))
+    if len(ids) != h["NAXIS2"] or np.any(ids[1:] == ids[:-1]):
+        raise RuntimeError(f"{path}: read {len(ids)} of {h['NAXIS2']} rows, or duplicate source_ids")
+    np.save(A23_IDS, ids)
+    print(f"A23 Table 1: {len(ids)} source_ids", flush = True)
+    return ids
+
+def a23_counts():
+    # n = XP + RV sources, k = those in A23 Table 1, shape (2 halves, N_PIX, N_G, N_C) like load_counts().
+    # The binned result is small and self-contained, so it can be built once and shared: with A23_COUNTS in place,
+    # neither the per-source download nor A23 Table 1 is needed.
+    if os.path.exists(A23_COUNTS):
+        f = np.load(A23_COUNTS)
+        n, k = f["n"], f["k"]
+        if n.shape != (2, N_PIX, N_G, N_C) or not (np.allclose(f["g_edges"], g_edges) and np.allclose(f["c_edges"], c_edges)
+                                                  and int(f["hp_level"]) == HP_LEVEL):
+            raise ValueError(f"{A23_COUNTS} was built on a different grid; delete it to rebuild from the downloads")
+        print(f"A23 inclusion counts from {A23_COUNTS}: {n.sum():.4g} sources, {k.sum() / n.sum():.3f} in Table 1", flush = True)
+        return n, k
+    n_chunks = 12 * 4**CHUNK_LEVEL
+    missing = [cc for cc in range(n_chunks) if not os.path.exists(f"{A23_PARENT_DIR}/chunk_{cc:03d}.csv")]
+    if missing:
+        raise RuntimeError(f"{len(missing)} A23-parent chunks missing (e.g. {missing[:5]}); run download_a23_parent()")
+    ids = a23_table1_ids()
+    n = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    k = np.zeros((2, N_PIX, N_G, N_C), dtype = np.float32)
+    for cc in range(n_chunks):
+        df = pd.read_csv(f"{A23_PARENT_DIR}/chunk_{cc:03d}.csv")
+        sid = df["source_id"].values.astype(np.int64)
+        ipix = sid // (2**35 * 4**(12 - HP_LEVEL))                     # = GAIA_HEALPIX_INDEX(HP_LEVEL, source_id)
+        ig = np.floor((df["g"].values - G_LO) / DG).astype(int)
+        ic = np.floor((df["g_rp"].values - C_LO) / DC).astype(int)
+        ok = (ig >= 0) & (ig < N_G) & (ic >= 0) & (ic < N_C)
+        pos = np.minimum(np.searchsorted(ids, sid), len(ids) - 1)
+        in_t1 = ids[pos] == sid
+        idx = (df["half"].values[ok], ipix[ok], ig[ok], ic[ok])
+        np.add.at(n, idx, 1)
+        np.add.at(k, idx, in_t1[ok].astype(np.float32))
+    frac_half0 = n[0].sum() / n.sum()
+    if not (0.49 < frac_half0 < 0.51):
+        raise RuntimeError(f"half 0 holds {frac_half0:.3f} of sources; the random split is broken")
+    np.savez_compressed(A23_COUNTS, n = n, k = k, g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL,
+                        query = a23_parent_query("lo", "hi"), table1_rows = len(ids))
+    print(f"A23 inclusion: {n.sum():.4g} XP + RV sources with giant colours, {k.sum() / n.sum():.3f} in Table 1", flush = True)
+    return n, k
+
 def pixel_zones():
     # sky zone of each healpixel centre for the abundance metallicity correction: index of the |b| band, plus
     # len(B_AB_EDGES) - 1 for inner-Galaxy pixels (|l| < L_INNER) in bands below 15 deg
@@ -434,18 +533,22 @@ def xprv_factor(n, k, sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, al
         info.update(monotone_fits = kept, monotone_rejected = rejected)
     return w * s_plat + (1 - w) * tail
 
-def build_factors(n, k, n_ab, k_ab):
-    # both factors from (summed or single-half) counts with the configured smoothing
+def build_factors(n, k, n_ab, k_ab, n_a23, k_a23):
+    # the three factors from (summed or single-half) counts with the configured smoothing
     sf_xprv = xprv_factor(n, k)
-    # giants outside the colour-magnitude range of the A23 table get the global abundance completeness
+    # giants outside the colour-magnitude range of the A23 table get the global abundance completeness, and
+    # likewise for A23 inclusion outside the downloaded colour range
     sf_ab = smooth_sf(n_ab, k_ab, SIGMA_G_AB, SIGMA_C_AB, ALPHA_AB, empty = k_ab.sum() / n_ab.sum())
-    return sf_xprv, sf_ab
+    sf_a23 = smooth_sf(n_a23, k_a23, SIGMA_G_A23, SIGMA_C_A23, ALPHA_A23, empty = k_a23.sum() / n_a23.sum())
+    return sf_xprv, sf_ab, sf_a23
 
 def build_sf(table_path = AB_TABLE):
     n, k = load_counts()
     n_ab, k_ab = load_abundance_counts()
-    sf_xprv, sf_ab = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0))
-    sf = sf_xprv * sf_ab
+    n_a23, k_a23 = a23_counts()
+    sf_xprv, sf_ab, sf_a23 = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0),
+                                           n_a23.sum(axis = 0), k_a23.sum(axis = 0))
+    sf = sf_xprv * sf_a23 * sf_ab
     stars = abundance_star_table(table_path)
     zones = pixel_zones()
     ab_rho = abundance_rho(stars, sf_ab, zones = zones)
@@ -454,6 +557,8 @@ def build_sf(table_path = AB_TABLE):
     plx_logsig, plx_q = plx_sigma_model(load_plx_counts().sum(axis = 0))
     print("parallax errors: residual quantiles (dex) per G range", np.round(plx_q, 3))
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
+                        sf_a23 = sf_a23.astype(np.float32), n_a23 = n_a23.sum(axis = 0), k_a23 = k_a23.sum(axis = 0),
+                        sigma_g_a23 = SIGMA_G_A23, sigma_c_a23 = SIGMA_C_A23, alpha_a23 = ALPHA_A23,
                         ab_rho = ab_rho, mh_ab_edges = MH_AB_EDGES, g_ab_edges = G_AB_EDGES, pix_zone = zones.astype(np.int16),
                         mh_offset = stars["mh_offset"],
                         plx_logsig = plx_logsig, plx_q = plx_q, plx_g_ranges = PLX_G_RANGES,
@@ -464,9 +569,12 @@ def build_sf(table_path = AB_TABLE):
                         sigma_g_ab = SIGMA_G_AB, sigma_c_ab = SIGMA_C_AB, alpha_ab = ALPHA_AB, selection = SELECTION)
 
     print(f"saved {SF_FILE}: {N_PIX} pixels x {N_G} G bins x {N_C} G-RP bins; Gaia: {n.sum():.4g} sources, "
-          f"{k.sum():.4g} with XP and RV; A23: {n_ab.sum():.4g} giants, {k_ab.sum():.4g} with abundances")
+          f"{k.sum():.4g} with XP and RV; A23 inclusion {k_a23.sum() / n_a23.sum():.3f}; "
+          f"A23: {n_ab.sum():.4g} giants, {k_ab.sum():.4g} with abundances")
 
 if __name__ == "__main__":
     download_counts()
     download_plx_counts()
+    if not os.path.exists(A23_COUNTS): # a shared a23_counts.npz replaces the per-source download and Table 1
+        download_a23_parent()
     build_sf()
