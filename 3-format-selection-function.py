@@ -230,7 +230,9 @@ def abundance_rho(stars, sf_ab, use = None, zones = None):
     K = np.bincount(cell, stars["has_ab"][use].astype(float), np.prod(shape)).reshape(shape)
     P = np.bincount(cell, pred, np.prod(shape)).reshape(shape)
     rho = (K + RHO_PSEUDO) / (P + RHO_PSEUDO)
-    rho *= P.sum(axis = 0, keepdims = True) / np.maximum((rho * P).sum(axis = 0, keepdims = True), 1e-30)
+    # (G range, zone) cells with no stars at all keep rho = 1 (no information, no correction)
+    P_tot, rhoP_tot = P.sum(axis = 0, keepdims = True), (rho * P).sum(axis = 0, keepdims = True)
+    rho *= np.where(P_tot > 0, P_tot / np.maximum(rhoP_tot, 1e-30), 1.)
     return rho
 
 def smooth_sf(n, k, sigma_g, sigma_c, alpha, empty = 0.):
