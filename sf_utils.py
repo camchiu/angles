@@ -81,11 +81,11 @@ P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rej
 SIGMA_G_AB = 2
 SIGMA_C_AB = 0.5
 ALPHA_AB   = 3
-# A23-inclusion (CatWISE) factor: same smoother as the abundance factor; settings from the held-out test
-# (`python sf_utils.py validate`, figures 1-3 a23)
-SIGMA_G_A23 = 4
+# A23-inclusion (CatWISE) factor: same smoother as the abundance factor; settings from the held-out test, which for
+# this factor also requires calibration at low S (LOW_S_TOL; `python sf_utils.py validate`, figures 1-3 a23)
+SIGMA_G_A23 = 2
 SIGMA_C_A23 = 0.5
-ALPHA_A23   = 3
+ALPHA_A23   = 1
 
 # metallicity dependence of the abundance factor: S_ab(pixel, G, G-RP) x rho([M/H] | G range, sky zone).
 # At fixed (pixel, G, G-RP), AspGap completeness depends on metallicity in the Galactic plane (held out: -13% to +5%
@@ -894,6 +894,12 @@ def smooth(n, k, choice, tag):
 LOW_S = (0.02, 0.3)    # where 1/S mass weights are large (shown in the calibration zoom)
 EDGE_BIAS_TOL = 0.05   # allowed mean relative bias of S at the RVS cutoff (true S 0.05-0.5), from the injection test
 PULL_TOL = 1.15        # allowed held-out pull std in every Galactic region (1 = pure binomial noise)
+LOW_S_TOL = 0.2        # A23 factor (check_low_s): allowed held-out |obs/pred - 1| at S in LOW_S, in every region with
+                       # >= LOW_S_MIN held-out sources there. A23 inclusion has sharp edges of its own (it falls steeply
+                       # at G < 9, WISE saturation, and at G ~ 14-15 in crowded fields), which strong G smoothing blurs:
+                       # likelihood alone chose sigma_G = 3-4, which overpredicts low S by 50-60%. Not applied to the
+                       # abundance factor, whose low-S cells hold ~0.03% of sources (the test would only chase noise).
+LOW_S_MIN = 1000
 
 def sharp_edge_truth(n, k, seed = 3):
     # Known selection function with a sharp (0.05 mag) G cutoff whose position varies from pixel to pixel by
@@ -911,17 +917,28 @@ def edge_bias(sf_rec, truth, n):
     m = DOMAIN[None] & (n > 0) & (truth > 0.05) & (truth < 0.5)
     return np.average((sf_rec / truth - 1)[m], weights = n[m])
 
-def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
+def low_s_bias(sf_a, n_b, k_b):
+    # largest held-out |observed / predicted - 1| among cells with predicted S in LOW_S, over the Galactic regions
+    # with at least LOW_S_MIN held-out sources there (the zoom row of the calibration figure)
+    worst = 0.
+    for pm in REGIONS.values():
+        p, nb, kb = sf_a[pm][:, DOMAIN], n_b[pm][:, DOMAIN], k_b[pm][:, DOMAIN]
+        low = (p >= LOW_S[0]) & (p < LOW_S[1])
+        if nb[low].sum() >= LOW_S_MIN:
+            worst = max(worst, abs(kb[low].sum() / (nb * p)[low].sum() - 1))
+    return worst
+
+def choose_smoothing(n, k, tag, check_edge, check_low_s = False, plot_dir = VALIDATION_DIR):
     # Maximise the two-fold held-out likelihood, among settings with no coherent per-pixel bias (held-out pull std
     # below PULL_TOL in every region) and, for the XP+RV factor (check_edge), bias below EDGE_BIAS_TOL at a known
     # sharp cutoff. Likelihood alone favours smoothing along G and strong sky shrinkage, which lower noise in
     # well-populated bins but blur the RVS magnitude cutoff and overpredict S just beyond it, where the mass
-    # weights 1/S are largest. The abundance factor has no sharp edge.
+    # weights 1/S are largest. The A23 factor (check_low_s) gets a direct check instead: held-out calibration at low S.
     import matplotlib.pyplot as plt
     (pa, va), (pr, vr), (pc, vc) = GRIDS[tag]
     n_test = n[:, :, DOMAIN].sum()
     shape = (len(va), len(vr), len(vc))
-    dll, bias, pstd = np.zeros(shape), np.zeros(shape), np.zeros(shape)
+    dll, bias, pstd, lows = np.zeros(shape), np.zeros(shape), np.zeros(shape), np.zeros(shape)
     if check_edge:
         truth = sharp_edge_truth(n, k)
         k_inj = np.random.default_rng(4).binomial(n[0].astype(np.int64), truth).astype(np.float32)
@@ -930,22 +947,27 @@ def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
             for jj, c in enumerate(vc):
                 choice = {pa: a, pr: r, pc: c}
                 for train in (0, 1): # two-fold: fit on one half, score on the other
-                    dll[aa, ii, jj] += loglike(smooth(n[train], k[train], choice, tag), n[1 - train], k[1 - train], DOMAIN)
+                    sf_train = smooth(n[train], k[train], choice, tag)
+                    dll[aa, ii, jj] += loglike(sf_train, n[1 - train], k[1 - train], DOMAIN)
+                    if check_low_s and train == 0:
+                        lows[aa, ii, jj] = low_s_bias(sf_train, n[1], k[1])
                 pstd[aa, ii, jj] = max_region_pull_std(pull_values(n, k, choice, tag))
                 if check_edge:
                     bias[aa, ii, jj] = edge_bias(smooth(n[0], k_inj, choice, tag), truth, n[0])
         print(f"[{tag}] {pa} = {a} done", flush = True)
 
     base = dll[0, 0, 0] # first grid point: weakest shrinkage, least smoothing
-    allowed = (np.abs(bias) < EDGE_BIAS_TOL) & (pstd < PULL_TOL)
+    allowed = (np.abs(bias) < EDGE_BIAS_TOL) & (pstd < PULL_TOL) & (lows < LOW_S_TOL)
     if not allowed.any():
-        raise RuntimeError(f"[{tag}] no setting has cutoff bias below {EDGE_BIAS_TOL:.0%} and pulls below {PULL_TOL}")
+        raise RuntimeError(f"[{tag}] no setting has cutoff bias below {EDGE_BIAS_TOL:.0%}, low-S bias below {LOW_S_TOL:.0%} "
+                           f"and pulls below {PULL_TOL}")
     best = np.unravel_index(np.where(allowed, dll, -np.inf).argmax(), dll.shape)
     best_unconstrained = np.unravel_index(dll.argmax(), dll.shape)
     as_choice = lambda ix: {pa: va[ix[0]], pr: vr[ix[1]], pc: vc[ix[2]]}
     choice = as_choice(best)
     print(f"[{tag}] likelihood-only optimum: {as_choice(best_unconstrained)}, cutoff bias {bias[best_unconstrained]:+.1%}, "
-          f"max pull std {pstd[best_unconstrained]:.2f}; chosen: {choice}, cutoff bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}")
+          f"max pull std {pstd[best_unconstrained]:.2f}, max low-S bias {lows[best_unconstrained]:.1%}; chosen: {choice}, "
+          f"cutoff bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}, max low-S bias {lows[best]:.1%}")
 
     fig, axes = plt.subplots(1, len(va), figsize = (3.4 * len(va), 3.3), sharey = True)
     scale = 1e3 / n_test
@@ -963,7 +985,8 @@ def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
     np.atleast_1d(axes)[0].set_ylabel(LABELS[pr])
     fig.colorbar(im, ax = axes, label = r"held-out $\Delta\ln L$ per source [$10^{-3}$]", shrink = 0.8)
     fig.suptitle(f"Smoothing choice, {FACTORS[tag]}: held-out likelihood (higher is better)"
-                 + f"; x = fails pull" + (" or cutoff-bias" if check_edge else "") + " test; star = chosen")
+                 + f"; x = fails pull" + (" or cutoff-bias" if check_edge else "") + (" or low-S calibration" if check_low_s else "")
+                 + " test; star = chosen")
     plt.savefig(f"{plot_dir}/1_smoothing_choice_{tag}.png", dpi = 150, bbox_inches = "tight")
     plt.close()
     gain = (dll[best] - base) / n_test
@@ -1379,7 +1402,7 @@ def run_validation(sample_path = "data/gaia_data/clean_table.parquet", table_pat
 
     choice, gain = choose_smoothing(n, k, "xprv", check_edge = True, plot_dir = plot_dir)
     choice_ab, gain_ab = choose_smoothing(n_ab, k_ab, "ab", check_edge = False, plot_dir = plot_dir)
-    choice_a23, gain_a23 = choose_smoothing(n_a23, k_a23, "a23", check_edge = False, plot_dir = plot_dir)
+    choice_a23, gain_a23 = choose_smoothing(n_a23, k_a23, "a23", check_edge = False, check_low_s = True, plot_dir = plot_dir)
     configured = (dict(alpha = ALPHA, sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL),
                   dict(alpha = ALPHA_AB, sigma_g = SIGMA_G_AB, sigma_c = SIGMA_C_AB),
                   dict(alpha = ALPHA_A23, sigma_g = SIGMA_G_A23, sigma_c = SIGMA_C_A23))
