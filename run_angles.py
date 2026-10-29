@@ -68,7 +68,8 @@ for mm in range(nbin_mh):
                "nstarmstar_created": iso_pd["nstarmstar_created"].values,
                "nstarmstar_living": iso_pd["nstarmstar_living"].values,
                "nstarmstar_remnant": iso_pd["nstarmstar_remnant"].values}
-        
+        iso["ext_table"] = angles_utils.ext_table(iso) # extinction of every isochrone point on the E grid (fast path)
+
         # save to cache
         iso_cache[(mm, alpha)] = iso
 
@@ -183,7 +184,12 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
             VX_local[kk, :] = xv_out[:, 3]
             VY_local[kk, :] = xv_out[:, 4]
             VZ_local[kk, :] = xv_out[:, 5]
-                
+
+            # sky position, distance modulus, map healpixel and E cell of each orbit point, shared by all populations
+            t0 = time.perf_counter()
+            geom = angles_utils.bin_geometry(coord, xv_out, E) if angles_utils.FAST_SF else None
+            angles_utils.add_time(timer, "selection", t0)
+
             for mm in range(nbin_mh):
                 for alpha in ["loa", "hia", "gap"]:
                     # bin values
@@ -205,7 +211,8 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
 
                         # model
                         sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0,
-                                                              mh_bin = mh_vals[mm]) # [M/H] dependence of abundance completeness
+                                                              mh_bin = mh_vals[mm], # [M/H] dependence of abundance completeness
+                                                              geom = geom)
                         t0 = angles_utils.add_time(timer, "selection", t0)
 
                         if np.nansum(sf_grid_sum) == 0: # data, but the model predicts no stars

@@ -779,16 +779,6 @@ def selection_function(X_EEP_weight, iso, sf, ext_func, return_ext = False, E = 
         E = E[pre_sf]
     A_G[pre_sf], A_BP[pre_sf], A_RP[pre_sf], A_W1[pre_sf], A_W2[pre_sf] = ext_func(l[pre_sf], b[pre_sf], dist_kpc[pre_sf], mh[pre_sf], Teff[pre_sf], logg[pre_sf], E = E)
 
-    # adjust mags for distance + extinction
-    G_obs  = G_abs + dm + A_G
-    BP_obs = BP_abs + dm + A_BP
-    RP_obs = RP_abs + dm + A_RP
-    W1_obs = W1_abs + dm + A_W1
-    W2_obs = W2_abs + dm + A_W2
-
-    require_keys(sf, ["plx_logsig", "plx_q", "plx_g_ranges", "pix_zone", "sf_a23_included"],
-                 "the parallax cut and the A23 (CatWISE) factor")
-
     # healpixel of the map: column 6 from angles_utils.get_pos_eep, or computed here
     ipix = np.zeros(len(l), dtype = int)
     if X_EEP_weight.shape[1] > 6:
@@ -796,20 +786,48 @@ def selection_function(X_EEP_weight, iso, sf, ext_func, return_ext = False, E = 
     elif pre_sf.any():
         ipix[pre_sf] = sf_pixels(sf, l[pre_sf], b[pre_sf])
 
-    # C: deterministic cuts x P(parallax / error > 4); S: measured map at the reddened (G, G - RP), only where C passes
-    sf1, sf2 = np.zeros(len(l)), np.zeros(len(l))
-    sf1[pre_sf] = (sample_cuts(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf]) *
-                   plx_pass_prob(sf, ipix[pre_sf], G_obs[pre_sf], 1 / dist_kpc[pre_sf]))
-    sel = pre_sf & (sf1 > 1e-6)
-    sf2[sel] = sf_lookup(sf, l[sel], b[sel], G_obs[sel], G_obs[sel] - RP_obs[sel], ipix = ipix[sel], mh = mh_bin)
-
-    # V: problematic stars
-    sf2 *= metal_poor_veto(mh, circ, BP_obs)
+    # rows failing the pre-cuts cannot be selected; the veto uses the mean [Fe/H] of all rows, as before
+    out = np.zeros(len(l))
+    out[pre_sf] = selection_rows(sf, ipix[pre_sf], dist_kpc[pre_sf], dm[pre_sf], circ[pre_sf], G_abs[pre_sf], BP_abs[pre_sf],
+                                 RP_abs[pre_sf], W1_abs[pre_sf], W2_abs[pre_sf], Teff[pre_sf], logg[pre_sf],
+                                 (A_G[pre_sf], A_BP[pre_sf], A_RP[pre_sf], A_W1[pre_sf], A_W2[pre_sf]),
+                                 mh_pop = np.mean(mh), mh_bin = mh_bin)
 
     if return_ext:
-        return sf1 * sf2, [A_G, A_BP, A_RP, A_W1, A_W2]
+        return out, [A_G, A_BP, A_RP, A_W1, A_W2]
     else:
-        return sf1 * sf2
+        return out
+
+def selection_rows(sf, ipix, dist_kpc, dm, circ, G_abs, BP_abs, RP_abs, W1_abs, W2_abs, Teff, logg, A, mh_pop, mh_bin = None):
+    # P(selected) = C x S x V for model stars that passed pre_cuts, one row per (position, isochrone point): ipix is the
+    # healpixel of the map (sf_pixels), dm the distance modulus, *_abs, Teff and logg the isochrone values, and
+    # A = (A_G, A_BP, A_RP, A_W1, A_W2) the extinctions. mh_pop: mean [Fe/H] of the population, which decides whether
+    # the metal-poor veto applies. Used by selection_function and by the fast path in angles_utils.model_J_sf, so the
+    # two cannot drift apart.
+    require_keys(sf, ["plx_logsig", "plx_q", "plx_g_ranges", "pix_zone", "sf_a23_included"],
+                 "the parallax cut and the A23 (CatWISE) factor")
+    A_G, A_BP, A_RP, A_W1, A_W2 = A
+
+    # adjust mags for distance + extinction
+    G_obs  = G_abs + dm + A_G
+    BP_obs = BP_abs + dm + A_BP
+    RP_obs = RP_abs + dm + A_RP
+    W1_obs = W1_abs + dm + A_W1
+    W2_obs = W2_abs + dm + A_W2
+
+    # C: deterministic cuts x P(parallax / error > 4), the latter only where the cuts pass; S: measured map at the
+    # reddened (G, G - RP), only where C > 1e-6
+    sf1 = np.zeros(len(G_obs))
+    cut = np.nonzero(sample_cuts(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs))[0]
+    sf1[cut] = plx_pass_prob(sf, ipix[cut], G_obs[cut], 1 / dist_kpc[cut])
+    sel = np.nonzero(sf1 > 1e-6)[0]
+    sf2 = np.zeros(len(G_obs))
+    sf2[sel] = sf_lookup(sf, None, None, G_obs[sel], G_obs[sel] - RP_obs[sel], ipix = ipix[sel], mh = mh_bin)
+
+    # V: problematic stars
+    sf2 *= metal_poor_veto(np.full(1, mh_pop), circ, BP_obs)
+
+    return sf1 * sf2
 
 def old_bp_lookup(l, b, BP_obs, BP_lim = 16.5, path = OLD_BP_SF):
     # previous BP-only selection function (as in angles_utils before the audit fix), for comparisons only

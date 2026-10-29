@@ -315,6 +315,67 @@ def get_pos_eep(ls, bs, dists, circ, eeps, iso):
 
     return out
 
+# Fast, exact path for model_J_sf (FAST_SF = False restores the original row-by-row path):
+#  - the extinction interpolants are linear in E at fixed ([M/H], Teff, log g), so for one population they equal a
+#    table over (isochrone point, E-grid node) interpolated linearly in E; the table is built once per population
+#    (ext_table) and the E cell of each position once per action bin (bin_geometry);
+#  - positions x isochrone points are handled by broadcasting instead of a tiled (n_pos * n_eep, 7) array and
+#    np.interp at the isochrone's own EEPs;
+#  - sky position, distance modulus, map healpixel and E cell are computed once per action bin and shared by all
+#    populations.
+# The selection itself is sf_utils.selection_rows, the same function selection_function uses.
+FAST_SF = True
+
+def e_cell(E):
+    # cell of the extinction grid's E axis and the fraction across it, extended linearly beyond the grid like the
+    # interpolants (fill_value = None)
+    E = np.asarray(E, dtype = float)
+    k = np.clip(np.searchsorted(E_bins, E, side = "right") - 1, 0, len(E_bins) - 2)
+    return k, (E - E_bins[k]) / (E_bins[k + 1] - E_bins[k])
+
+def ext_table(iso):
+    # extinctions (A_G, A_BP, A_RP, A_W1, A_W2) of every isochrone point at every E node, shape (5, n_eep, len(E_bins))
+    n_eep, n_E = len(iso["EEP"]), len(E_bins)
+    nodes = np.column_stack((np.repeat(np.asarray(iso["[Fe/H]"], dtype = float), n_E),
+                             np.repeat(10 ** np.asarray(iso["log_Teff"], dtype = float), n_E),
+                             np.repeat(np.asarray(iso["log_g"], dtype = float), n_E),
+                             np.tile(E_bins, n_eep)))
+    return np.array([interp(nodes).reshape(n_eep, n_E) for interp in
+                     (A_GaiaG_interp, A_GaiaBP_interp, A_GaiaRP_interp, A_WISE1_interp, A_WISE2_interp)])
+
+def bin_geometry(coord, xv_out, E):
+    # per-position quantities shared by all populations of one action bin
+    gal = coord.galactic
+    l, b, dist_kpc = gal.l.deg, gal.b.deg, gal.distance.kpc
+    kE, fE = e_cell(E)
+    return {"l": l, "b": b, "dist_kpc": dist_kpc, "circ": xv_out[:, 6], "dm": 5 * np.log10(dist_kpc * 1e3) - 5,
+            "ipix": sf_utils.sf_pixels(XP_RV_SF, l, b), "kE": kE, "fE": fE}
+
+def selection_point_sums(geom, iso, mh_bin = None):
+    # sum over isochrone points of P(selected) x IMF weight, for every position of the action bin (the quantity the
+    # original path gets from selection_function and np.nansum over the tiled array)
+    eep = np.asarray(iso["EEP"], dtype = float)
+    if np.any(np.diff(eep) <= 0):
+        raise ValueError("selection_point_sums needs strictly increasing EEPs (one isochrone age); use FAST_SF = False")
+    tab = iso["ext_table"] if isinstance(iso, dict) and "ext_table" in iso else ext_table(iso)
+
+    col = lambda key: np.asarray(iso[key], dtype = float)
+    G_abs, BP_abs, RP_abs = col("Gaia_G_EDR3"), col("Gaia_BP_EDR3"), col("Gaia_RP_EDR3")
+    W1_abs, W2_abs = col("WISE_W1"), col("WISE_W2")
+    Teff, logg, weight = 10 ** col("log_Teff"), col("log_g"), col("weight")
+
+    pre = sf_utils.pre_cuts(G_abs[None, :], BP_abs[None, :], geom["dm"][:, None], Teff[None, :], logg[None, :], W1_abs[None, :])
+    ip, ie = np.nonzero(pre)   # (position, isochrone point) of every row that can pass
+
+    kE, fE = geom["kE"][ip], geom["fE"][ip]
+    A = tab[:, ie, kE] * (1 - fE) + tab[:, ie, kE + 1] * fE
+
+    p_sel = sf_utils.selection_rows(XP_RV_SF, geom["ipix"][ip], geom["dist_kpc"][ip], geom["dm"][ip], geom["circ"][ip],
+                                    G_abs[ie], BP_abs[ie], RP_abs[ie], W1_abs[ie], W2_abs[ie], Teff[ie], logg[ie], tuple(A),
+                                    mh_pop = np.mean(col("[Fe/H]")), mh_bin = mh_bin)
+    w = p_sel * weight[ie]
+    return np.bincount(ip, weights = np.where(np.isfinite(w), w, 0.), minlength = len(geom["dm"]))
+
 #####################################
 ######### SELECTION FUNCTION ########
 #####################################
@@ -485,23 +546,30 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
 
     return coord, act_ang, xv_out, E
 
-def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1, mh_bin = None):
+def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1, mh_bin = None, geom = None):
+    # geom: bin_geometry(coord, xv_out, E), computed once per action bin and shared by its populations (fast path only)
     if coord == [0]:
         return [0], [0], [0]
 
-    # create array for position, eep
     ang = act_ang[:, 3:]
-    l, b, dist_kpc, circ = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc, xv_out[:, 6]
-    eeps = isochrone["EEP"]
 
-    # apply selection function
-    sf_grid_sum = np.zeros(n_pixel**3, dtype=np.float64)
-    X_EEP_weight = get_pos_eep(l, b, dist_kpc, circ, eeps, isochrone)
-    sf = selection_function(X_EEP_weight, isochrone, E = np.repeat(E, len(eeps), axis = 0), mh_bin = mh_bin)
-    # sf_grid = sf.reshape((n_pixel**3, len(eeps)))
-    sf_weighted = sf * X_EEP_weight[:, 5]
-    sf_grid_weighted = sf_weighted.reshape((n_pixel**3, len(eeps)))
-    sf_grid_sum = np.nansum(sf_grid_weighted, axis = 1)  # sum across eeps for each point in orbit (theta)
+    if FAST_SF:
+        if geom is None:
+            geom = bin_geometry(coord, xv_out, E)
+        l, b, dist_kpc = geom["l"], geom["b"], geom["dist_kpc"]
+        sf_grid_sum = selection_point_sums(geom, isochrone, mh_bin = mh_bin)
+
+    else:
+        # create array for position, eep
+        l, b, dist_kpc, circ = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc, xv_out[:, 6]
+        eeps = isochrone["EEP"]
+
+        # apply selection function
+        X_EEP_weight = get_pos_eep(l, b, dist_kpc, circ, eeps, isochrone)
+        sf = selection_function(X_EEP_weight, isochrone, E = np.repeat(E, len(eeps), axis = 0), mh_bin = mh_bin)
+        sf_weighted = sf * X_EEP_weight[:, 5]
+        sf_grid_weighted = sf_weighted.reshape((n_pixel**3, len(eeps)))
+        sf_grid_sum = np.nansum(sf_grid_weighted, axis = 1)  # sum across eeps for each point in orbit (theta)
 
     sf_grid_sum /= n_pixel**3 # scale to grid size such that sum = 1
 
