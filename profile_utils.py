@@ -7,6 +7,7 @@
 # one J_r slice at a time, so only one slice (~few hundred MB) is in memory instead of the full ~25 GB.
 # Every function takes the geometry as `geo` (from load_reprojection) instead of relying on notebook globals.
 
+import os
 import numpy as np
 from scipy.optimize import curve_fit
 
@@ -43,15 +44,23 @@ def cut_overflow(arr):
     return arr
 
 def load_run(run = "run36", cut = True):
-    # living + remnant mass for the mid / +age / -age runs, and the observed counts. cut = True removes the overflow bin.
+    # living + remnant mass for the mid / +age / -age runs, and the observed counts. cut = True removes the overflow bin,
+    # but only for runs on the default action grid (other grids have no overflow bin). Runs without _ep / _em get zero
+    # age shifts, so their errors are Poisson only.
     out = {}
     for key in ["MJ", "MJr"]:
         mid = np.load(f"output/{run}_mid/{key}.npy")
-        out[key]          = mid
-        out[key + "ep"]   = np.load(f"output/{run}_ep/{key}.npy") - mid
-        out[key + "em"]   = mid - np.load(f"output/{run}_em/{key}.npy")
-        out[key + "err"]  = np.load(f"output/{run}_mid/{key}err.npy")
+        out[key] = mid
+        for s, sign in [("ep", 1), ("em", -1)]:
+            path = f"output/{run}_{s}/{key}.npy"
+            if os.path.exists(path):
+                out[key + s] = sign * (np.load(path) - mid)
+            else:
+                print(f"no {path}: {key}{s} set to 0 (no age systematics)")
+                out[key + s] = np.zeros_like(mid)
+        out[key + "err"] = np.load(f"output/{run}_mid/{key}err.npy")
     out["Ndat"] = np.load(f"output/{run}_mid/Ndat.npy")
+    cut = cut and out["MJ"].shape[:3] == tuple(nbin_J)
     return {k: cut_overflow(v) for k, v in out.items()} if cut else out
 
 def load_reprojection(run = "run36", mmap_mode = "r"):

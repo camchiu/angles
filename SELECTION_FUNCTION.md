@@ -343,15 +343,29 @@ built to be unbiased at the RVS cutoff rather than merely low-noise.
 Built from one random half and tested on the other, in the domain the model uses (G < 16, 0.3 < G−RP < 3).
 Figures are in `plots/sf_validation/`.
 
+Last full run: 2026-10-29, with the current map (S_xprv × S_a23 × S_ab) and parallax table (ZP = 0). For every
+factor the held-out optimum equals the configured settings (no WARNING).
+
 1. **Smoothing choice**: held-out binomial log-likelihood over a grid of (α, σ) per factor, restricted to settings
-   whose held-out pulls have std < 1.15 in every Galactic region and (for XP+RV) whose bias at an injected sharp cutoff
-   is < 5 %.
+   whose held-out pulls have std < 1.15 in every Galactic region, (for XP+RV) whose bias at an injected sharp cutoff
+   is < 5 %, and (for A23 inclusion) whose held-out calibration at 0.02 < S < 0.3 is within 20 % in every region.
+
+   | factor | likelihood-only optimum | chosen (= configured) | checks of the chosen setting |
+   |---|---|---|---|
+   | XP+RV | α 3, σ_plateau 3, σ_tail 0 | the same | cutoff bias +4.3 %, max pull std 1.04 |
+   | abundance | α 30, σ_G 2, σ_c 0.5 (pull std 1.56, fails) | α 3, σ_G 2, σ_c 0.5 | max pull std 1.06 |
+   | A23 inclusion | α 10, σ_G 3, σ_c 0.5 (low-S bias 61 %, pull std 1.30, fails) | α 1, σ_G 2, σ_c 0.5 | low-S bias 17.7 %, max pull std 0.90 |
+
 2. **Calibration**: predicted vs observed selected fraction in bins of predicted S, per region. The mean |obs − pred| is
-   0.001–0.003 for XP+RV and 0.001–0.002 for the abundance factor.
-3. **Pulls** in 0.5 mag × 0.5 colour blocks per pixel: std 0.98–1.04 per region for XP+RV.
+   0.0006–0.003 for XP+RV, 0.001–0.002 for the abundance factor and 0.002–0.003 for A23 inclusion.
+3. **Pulls** in 0.5 mag × 0.5 colour blocks per pixel, std per region: 0.98–1.04 for XP+RV, 0.69–1.06 for abundance and
+   0.83–0.90 for A23 inclusion.
 4. **Injection**: recovery of a known sharp-edged S. The chosen smoother has an RMS error at the edge of 0.10 and a bias
    of +0.014, compared with 0.17 / +0.012 for shrinkage only.
-5. **Real stars**: S at every clean-sample star (in-sample sanity check).
+5. **Real stars**: S at every clean-sample star (in-sample sanity check). With all three factors, S < 0.05 for 0.02 % of
+   the stars (0.03 % at |b| < 5°), against 0.16 % (0.36 %) for the old BP-only map. Stars with S < 0.3 carry 3.9 % of
+   the mass weight Σ 1/S (0.11 % at |b| > 30°).
+6. **Parallax cut** (`validate_plx`, section 3.6): halves differ by ≤ 0.0013; median P_ϖ at the sample stars 0.96.
 
 ---
 
@@ -385,13 +399,30 @@ So disk masses go **down** by about 25–30 % for the coldest orbits and about 7
 larger at higher [M/H], whose giants are redder. Reruns of `run_angles.py` are needed for this to reach the results;
 run36 used the old map.
 
+### Single-cell check of the 2026-10-29 changes (A23 factor, parallax zero point)
+One cell was run through the per-cell pipeline of `run_angles.run_met_bin` (`model_J_dust` → `model_J_sf` →
+`norm_factor`) with three versions of the selection function on the same orbit sample. The cell is
+(ii, jj, kk) = (6, 1, 39), [M/H] = +0.25, low α: an inner cold-disk orbit with N_obs = 181, median R = 4.8 kpc,
+median |z| = 0.06 kpc, median d = 9.4 kpc and median E = 2.8 along the orbit.
+
+| selection function | P = Σ P_c | M_living [M☉] | vs old |
+|---|---|---|---|
+| old: no S_a23, ZP = −0.017 | 1.851 × 10⁻⁵ | (3.31 ± 0.29) × 10⁶ | — |
+| + S_a23, ZP = −0.017 | 1.367 × 10⁻⁵ | (4.49 ± 0.39) × 10⁶ | P × 0.739, M × 1.35 |
+| current: S_a23, ZP = 0 | 1.372 × 10⁻⁵ | (4.47 ± 0.39) × 10⁶ | P × 0.741, M × 1.35 |
+
+* S_a23 lowers P by 26 % on this orbit, because CatWISE misses crowded inner-plane sources, so the mass rises by ×1.35.
+* The zero-point fix changes P by only +0.3 % here: the stars on this orbit that we can see are relatively nearby, while
+  the fix matters for faint stars beyond about 6 kpc (section 3.6).
+* The old version agrees with the stored `run37_mid` value (P = 1.74 × 10⁻⁵) to 6 %, about what a different random sample of orbit angles gives.
+* Reproduce with `one_bin_test.py ii jj kk mm alpha` (kept in the session scratchpad, not in the repository).
+
 ---
 
 ## 9. Open items / known limitations
 
-1. **Smoothing settings**: updated to the validation optimum (section 3.5). The validation itself has not been re-run
-   with the new settings in place; it chose them, so it should report no WARNING, but `python sf_utils.py validate`
-   (~30 min) would confirm it.
+1. **Smoothing settings**: confirmed. The full validation was re-run on 2026-10-29 with all three factors in place, and
+   every factor's held-out optimum equals the configured settings (section 7).
 2. **Scanning-law stripes**: in 211 high-latitude pixels (median |b| = 57°) the sky shrinkage pulls sparse bins towards a
    parent pixel that straddles the edge of a low-coverage stripe. Out of sample, S_xprv is overpredicted there by about 3 %
    per pixel on average; in the 30 worst pixels obs/pred is 0.63–0.9 for G < 14. With α = 0.3 the effect disappears
@@ -409,6 +440,7 @@ run36 used the old map.
 ```bash
 python sf_utils.py build          # or: python 3-format-selection-function.py
 python sf_utils.py validate data/gaia_data/clean_table.parquet
+python sf_utils.py validate_a23   # A23 inclusion factor only (also part of validate), section 3.3b
 python sf_utils.py validate_plx   # parallax cut table, section 3.6
 python sf_utils.py diagnostics
 ```
