@@ -6,6 +6,7 @@ os.environ["OPENBLAS_NUM_THREADS"]="1"
 
 import numpy as np
 import gc
+import time
 import angles_utils
 import multiprocessing
 
@@ -130,6 +131,12 @@ def run_met_bin(ii, jj, kk, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_val
 
     xv_local    = np.zeros((6, NANG**3)) # x, y, z, vx, vy, vz
 
+    # no data in any metallicity / alpha bin: skip the orbit mapping and model (maps stay 0, masses NaN)
+    if angles_utils.counts5d[ii, jj, kk].sum() == 0:
+        MJi_local[:] = MJierr_local[:] = MJ_local[:] = MJerr_local[:] = MJr_local[:] = MJrerr_local[:] = np.nan
+        return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, xv_local,
+                MJi_local, MJierr_local, GOFchi2_local)
+
     # query dust for action
     action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
     coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
@@ -218,6 +225,8 @@ if __name__ == "__main__":
     angles_utils.init_agama()
 
     n = 64
+    n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() # CPUs this job may use
+    print(f"{n} workers, {n_cpu} CPUs available to this job", flush = True)
     os.makedirs(f"output/run{run}", exist_ok = True)
     MJi   = open_out("MJi",   np.float64, stat_shape)
     MJierr= open_out("MJierr", np.float64, stat_shape)
@@ -243,11 +252,29 @@ if __name__ == "__main__":
     # tasks are single (Jr, Jz, Jphi) bins, i.e. nbin_J[2] times smaller than the old (Jr, Jz) tasks, so workers are
     # recycled after nbin_J[2] times as many tasks as before (20) to keep the same memory cadence
     with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20 * nbin_J[2]) as pool:
-        loop_vals = create_vals(nbin_J[0], nbin_J[1], nbin_J[2])
+        loop_vals = [v for v in create_vals(nbin_J[0], nbin_J[1], nbin_J[2]) if not done[v]] # skip bins finished in an earlier run
 
+        # progress is weighted by the expected cost of each bin: empty bins are free, a bin with data costs about
+        # 8 cells' worth of model_J_sf for the orbit mapping + dust, plus 1 per data cell
+        ncell = (angles_utils.counts5d.reshape(*nbin_J, -1) > 0).sum(-1)
+        cost = np.where(ncell > 0, 8 + ncell, 0)
+        cost_total = sum(cost[v] for v in loop_vals)
+        n_data = sum(ncell[v] > 0 for v in loop_vals)
+        print(f"{len(loop_vals)} bins to run, {n_data} with data", flush=True)
+
+        t0 = t_print = time.time()
+        cost_done = n_data_done = 0
         for count, (ii, jj, kk) in enumerate(pool.imap_unordered(run_loop, loop_vals), start=1):
-            if count % 1000 == 0 or count == len(loop_vals):
-                print(f"Finished {count}/{len(loop_vals)}: last {ii} {jj} {kk}", flush=True)
+            cost_done += cost[ii, jj, kk]
+            n_data_done += ncell[ii, jj, kk] > 0
+            if time.time() - t_print > 600 or count == len(loop_vals): # every 10 minutes
+                t_print = time.time()
+                elapsed = t_print - t0
+                frac = cost_done / cost_total if cost_total else 1
+                left = elapsed * (1 - frac) / frac if frac else np.nan
+                print(f"[{time.strftime('%m-%d %H:%M')}] {100 * frac:5.1f}% | bins with data {n_data_done}/{n_data} | "
+                      f"all bins {count}/{len(loop_vals)} | elapsed {elapsed / 3600:.1f} h | ~{left / 3600:.1f} h left | "
+                      f"{elapsed * n / max(n_data_done, 1):.0f} s per bin with data per worker | load {os.getloadavg()[0]:.0f}", flush=True)
         
     # explicit flush before trusting the file on disk
     for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ):

@@ -42,8 +42,8 @@ def inv_trans_action(action):
 ############### DATA ################
 #####################################
 
-J_data = np.load("data/J_full.npy")
-T_data = np.load("data/T_full.npy")
+J_data = np.load("data/gaia_data/J_full.npy")
+T_data = np.load("data/gaia_data/T_full.npy")
 
 T_sorted = None
 bin_starts = None
