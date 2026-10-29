@@ -4,9 +4,11 @@
 #
 #     P(selected) = C(star) x S(pixel, G, G-RP) x V(star)
 #
-#     C  deterministic sample cuts (G < 16, BP < 16.5, parallax / error > 4, Teff, logg, W1 / W2 giant cuts), 0 or 1
-#     S  measured probability of having the data the sample needs, the product of two factors:
+#     C  sample cuts: 6 < G < 16, BP < 16.5, Teff, logg, W1 / W2 giant cuts (0 or 1) times P_plx, the probability of
+#        parallax / error > 4 at observed G and true distance d from the parallax errors of Gaia sources (section 2b)
+#     S  measured probability of having the data the sample needs, the product of three factors:
 #            S_xprv = P(has_xp_continuous and radial_velocity is not null | Gaia source with G, G-RP, pixel)
+#            S_a23  = P(in A23 Table 1, i.e. has a CatWISE counterpart | XP and RV, G, G-RP, pixel)
 #            S_ab   = P(AspGap [M/H] and [alpha/M] both available | A23 Table 2 giant with RV and BP < 16.5, G, G-RP, pixel)
 #     V  veto of metal-poor ([M/H] <= -1), near-circular (circularity > 0.98), faint (BP > 14.5) stars, 0 or 1
 #
@@ -17,7 +19,8 @@
 #
 # Contents
 #   1. grid and smoothing settings
-#   2. building the map: Gaia archive counts + A23/AspGap counts -> smoothed S, saved to data/selection_function/xp_rv_sf.npz
+#   2. building the map: Gaia archive counts + A23 inclusion counts + A23/AspGap counts -> smoothed S, saved to
+#      data/selection_function/xp_rv_sf.npz
 #   3. lookup: load_sf, sf_pixels, sf_lookup
 #   4. model side: sample cuts C, veto V, and selection_function() used by angles_utils / run_angles
 #   5. validation: held-out tests and the choice of smoothing (figures in plots/sf_validation/)
@@ -26,6 +29,8 @@
 # Usage (from the repository root, in the conda env with healpy):
 #   python sf_utils.py build                      download counts (cached) and write xp_rv_sf.npz
 #   python sf_utils.py validate [sample.parquet]  held-out validation, ~30 min
+#   python sf_utils.py validate_a23               held-out validation of the A23 inclusion factor only
+#   python sf_utils.py validate_plx               figures and checks of the parallax cut table P(G, d) (section 2b)
 #   python sf_utils.py diagnostics                diagnostic figures (needs angles_utils, i.e. agama + dustmaps)
 
 import os
@@ -47,6 +52,7 @@ COUNTS_DIR = f"{OUT_DIR}/counts"
 SF_FILE    = f"{OUT_DIR}/xp_rv_sf.npz"
 AB_TABLE   = "data/gaia_data/combined_full_table.parquet" # A23 Table 2 + AspGap, written by 2-format-data.py
 AB_COUNTS  = f"{OUT_DIR}/abundance_counts.npz"
+A23_COUNTS = f"{OUT_DIR}/a23_counts.npz"                  # binned A23 Table 1 inclusion counts (built on the audit-fixes branch)
 OLD_BP_SF  = "data/BP05_SF.npy"   # previous BP-only map (Galactic RING nside 16, BP = 6 ... 16.6 in 0.01 mag), comparison only
 
 HP_LEVEL    = 4                  # healpix level of the map (nside = 16), nested ordering, ICRS (as GAIA_HEALPIX_INDEX)
@@ -73,8 +79,26 @@ P_REJECT      = 0.01  # monotone fit not used for a (pixel, colour) sequence rej
 SIGMA_G_AB = 2
 SIGMA_C_AB = 0.5
 ALPHA_AB   = 3
+# A23-inclusion (CatWISE) factor: same smoother as the abundance factor; settings from the held-out test on the
+# audit-fixes branch, which for this factor also requires calibration at low S
+SIGMA_G_A23 = 2
+SIGMA_C_A23 = 0.5
+ALPHA_A23   = 1
 
 SELECTION = "has_xp_continuous AND radial_velocity IS NOT NULL"
+
+# parallax / parallax_error > PLX_CUT as a probability P(G, d) from the parallax errors of all Gaia sources (section 2b)
+PLX_COUNTS_DIR = f"{OUT_DIR}/plx_hist"
+PLX_FILE       = f"{OUT_DIR}/plx_prob.npz"
+PLX_CUT     = 4
+PLX_ZP      = 0.                # mas, parallax zero point (plx_obs = plx_true + ZP). 0: the A23 parallaxes the cut is
+                                # applied to are already Lindegren et al. (2021) corrected (A23 - DR3 = +0.04 mas median);
+                                # -0.017 (the DR3 quasar zero point) would correct them a second time
+PLX_C_LO, PLX_C_HI = 0.4, 1.6   # G - RP range of the sources used (giant-like colours)
+PLX_S_LO, PLX_DS, PLX_NS = -2.5, 0.02, 175 # log10(parallax_error / mas) bins: -2.5 ... 1.0
+PLX_SIGMA_G = 1                 # Gaussian smoothing of the histogram along G, bins of 0.1 mag
+PLX_G_BRIGHT = 11.0             # P = 1 for G < PLX_G_BRIGHT: bright giants have small parallax errors (P > 0.9 there even for M_G = -2.5)
+PLX_D = np.geomspace(0.05, 30, 400)  # kpc, distance grid of the table
 
 N_PIX = 12 * 4**HP_LEVEL
 N_G   = int(round((G_HI - G_LO) / DG))
@@ -89,6 +113,7 @@ c_mid = 0.5 * (c_edges[1:] + c_edges[:-1])
 #####################################
 # Steps:
 #   1. download binned Gaia counts (n sources, k with XP and RV) from the archive, in sky chunks, cached to disk;
+#      load the binned A23 inclusion counts (n XP + RV sources, k in A23 Table 1);
 #      bin the A23 + AspGap table (n giants with RV and BP < 16.5, k with abundances) on the same grid
 #   2. shrink sparse healpixels towards their parent pixel (hierarchical, nested), and smooth along G: for the
 #      XP+RV factor with plateau smoothing plus a tested monotone fit through the RVS cutoff (xprv_factor), for
@@ -96,9 +121,8 @@ c_mid = 0.5 * (c_edges[1:] + c_edges[:-1])
 #      and low-noise everywhere without blurring the cutoff
 #   3. save S, both factors, the raw counts and all settings to data/selection_function/xp_rv_sf.npz
 #
-# The deterministic sample cuts (BP < 16.5, parallax, Teff, logg, W1) are applied separately (section 4), so they are
-# NOT folded in here. Not included: the completeness of the CatWISE crossmatch that A23 Table 2 requires (it cannot be
-# measured from Table 2 itself).
+# The sample cuts (BP < 16.5, parallax, Teff, logg, W1) are applied separately (section 4), so they are
+# NOT folded in here.
 
 def chunk_query(chunk):
     # source_id encodes the level-12 nested ICRS healpix index as source_id // 2^35, so a level-L pixel is a
@@ -121,19 +145,56 @@ def chunk_query(chunk):
     GROUP BY ipix, ig, ic, half
     """
 
-def download_counts(max_tries = 5):
+def plx_chunk_query(chunk):
+    # histogram of log10(parallax_error) per G bin (and random half) for sources with giant-like colours; sources
+    # without a parallax (2p solutions) fall in the NULL bin of isig
+    span = 4**(12 - CHUNK_LEVEL) * 2**35
+    return f"""
+    SELECT to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
+           to_integer(FLOOR((LOG10(parallax_error) + {-PLX_S_LO}) / {PLX_DS})) AS isig,
+           to_integer(MOD(random_index, 2)) AS half,
+           COUNT(*) AS n
+    FROM gaiadr3.gaia_source
+    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+      AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI}
+      AND g_rp > {PLX_C_LO} AND g_rp < {PLX_C_HI}
+    GROUP BY ig, isig, half
+    """
+
+PLX_PIX_LEVEL = 3 # healpix level of the per-pixel parallax-error histograms, used only to test the all-sky table
+PLX_PIX_DIR   = f"{OUT_DIR}/plx_hist_pix"
+
+def plx_pix_chunk_query(chunk):
+    # as plx_chunk_query, per level-PLX_PIX_LEVEL healpixel (nested ICRS) instead of per random half
+    span = 4**(12 - CHUNK_LEVEL) * 2**35
+    return f"""
+    SELECT to_integer(GAIA_HEALPIX_INDEX({PLX_PIX_LEVEL}, source_id)) AS ipix,
+           to_integer(FLOOR((phot_g_mean_mag - {G_LO}) / {DG})) AS ig,
+           to_integer(FLOOR((LOG10(parallax_error) + {-PLX_S_LO}) / {PLX_DS})) AS isig,
+           COUNT(*) AS n
+    FROM gaiadr3.gaia_source
+    WHERE source_id >= {chunk * span} AND source_id < {(chunk + 1) * span}
+      AND phot_g_mean_mag > {G_LO} AND phot_g_mean_mag < {G_HI}
+      AND g_rp > {PLX_C_LO} AND g_rp < {PLX_C_HI}
+    GROUP BY ipix, ig, isig
+    """
+
+def download_counts(max_tries = 5, query = None, counts_dir = None):
+    # query / counts_dir default to the XP+RV counts; pass plx_chunk_query, PLX_COUNTS_DIR for the parallax histograms
+    query = query or chunk_query
+    counts_dir = counts_dir or COUNTS_DIR
     from astroquery.gaia import Gaia
-    os.makedirs(COUNTS_DIR, exist_ok = True)
+    os.makedirs(counts_dir, exist_ok = True)
     n_chunks = 12 * 4**CHUNK_LEVEL
 
     for chunk in range(n_chunks):
-        path = f"{COUNTS_DIR}/chunk_{chunk:03d}.csv"
+        path = f"{counts_dir}/chunk_{chunk:03d}.csv"
         if os.path.exists(path):
             continue
 
         for attempt in range(max_tries):
             try:
-                df = Gaia.launch_job_async(chunk_query(chunk)).get_results().to_pandas()
+                df = Gaia.launch_job_async(query(chunk)).get_results().to_pandas()
                 df.to_csv(path + ".tmp", index = False)
                 os.replace(path + ".tmp", path) # only complete chunks are ever cached
                 print(f"chunk {chunk + 1}/{n_chunks}: {len(df)} bins, {df['n'].sum()} sources", flush = True)
@@ -197,6 +258,22 @@ def load_abundance_counts():
         return abundance_counts()
     f = np.load(AB_COUNTS)
     return f["n"], f["k"]
+
+# A23 Table 1 holds only XP sources with a CatWISE match (their W1, W2 enter the abundance inference), and Table 2
+# (the sample) is drawn from it. A source with XP and RV can therefore still be missing because CatWISE has no
+# counterpart: blended or confused in the crowded midplane and bulge, or too bright. This factor is
+# P(in A23 Table 1 | XP and RV, pixel, G, G-RP), measured by matching the source_ids of the XP + RV parent
+# (G < 16.5, BP < 16.5, 0.3 < G - RP < 3) against Table 1. The A23 cuts on Table 1 -> Table 2 (Teff, logg, parallax,
+# W1) are the model's own cuts (section 4), and the abundance factor starts from Table 2.
+def load_a23_counts():
+    # n = XP + RV sources, k = those in A23 Table 1, shape (2 halves, N_PIX, N_G, N_C) like load_counts()
+    f = np.load(A23_COUNTS)
+    n, k = f["n"], f["k"]
+    if n.shape != (2, N_PIX, N_G, N_C) or not (np.allclose(f["g_edges"], g_edges) and np.allclose(f["c_edges"], c_edges)
+                                              and int(f["hp_level"]) == HP_LEVEL):
+        raise ValueError(f"{A23_COUNTS} was built on a different grid")
+    print(f"A23 inclusion counts from {A23_COUNTS}: {n.sum():.4g} sources, {k.sum() / n.sum():.3f} in Table 1", flush = True)
+    return n, k
 
 def smooth_sf(n, k, sigma_g, sigma_c, alpha, empty = 0.):
     # n, k: (N_PIX, N_G, N_C) counts. Returns S with the same shape. `empty` is the value for (G, G-RP) bins with
@@ -273,19 +350,25 @@ def xprv_factor(n, k, sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, al
         info.update(monotone_fits = kept, monotone_rejected = rejected)
     return w * s_plat + (1 - w) * tail
 
-def build_factors(n, k, n_ab, k_ab):
-    # both factors from (summed or single-half) counts with the configured smoothing
+def build_factors(n, k, n_ab, k_ab, n_a23, k_a23):
+    # the three factors from (summed or single-half) counts with the configured smoothing
     sf_xprv = xprv_factor(n, k)
-    # giants outside the colour-magnitude range of the A23 table get the global abundance completeness
+    # giants outside the colour-magnitude range of the A23 table get the global abundance completeness, and
+    # likewise for A23 inclusion outside the downloaded colour range
     sf_ab = smooth_sf(n_ab, k_ab, SIGMA_G_AB, SIGMA_C_AB, ALPHA_AB, empty = k_ab.sum() / n_ab.sum())
-    return sf_xprv, sf_ab
+    sf_a23 = smooth_sf(n_a23, k_a23, SIGMA_G_A23, SIGMA_C_A23, ALPHA_A23, empty = k_a23.sum() / n_a23.sum())
+    return sf_xprv, sf_ab, sf_a23
 
 def build_sf():
     n, k = load_counts()
     n_ab, k_ab = load_abundance_counts()
-    sf_xprv, sf_ab = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0))
-    sf = sf_xprv * sf_ab
+    n_a23, k_a23 = load_a23_counts()
+    sf_xprv, sf_ab, sf_a23 = build_factors(n.sum(axis = 0), k.sum(axis = 0), n_ab.sum(axis = 0), k_ab.sum(axis = 0),
+                                           n_a23.sum(axis = 0), k_a23.sum(axis = 0))
+    sf = sf_xprv * sf_a23 * sf_ab
     np.savez_compressed(SF_FILE, sf = sf.astype(np.float32), sf_xprv = sf_xprv.astype(np.float32), sf_ab = sf_ab.astype(np.float32),
+                        sf_a23 = sf_a23.astype(np.float32), n_a23 = n_a23.sum(axis = 0), k_a23 = k_a23.sum(axis = 0),
+                        sigma_g_a23 = SIGMA_G_A23, sigma_c_a23 = SIGMA_C_A23, alpha_a23 = ALPHA_A23,
                         n = n.sum(axis = 0), k = k.sum(axis = 0), n_ab = n_ab.sum(axis = 0), k_ab = k_ab.sum(axis = 0),
                         g_edges = g_edges, c_edges = c_edges, hp_level = HP_LEVEL, nest = True, frame = "icrs",
                         sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL, alpha = ALPHA, g_switch = G_SWITCH,
@@ -293,20 +376,76 @@ def build_sf():
                         sigma_g_ab = SIGMA_G_AB, sigma_c_ab = SIGMA_C_AB, alpha_ab = ALPHA_AB, selection = SELECTION)
 
     print(f"saved {SF_FILE}: {N_PIX} pixels x {N_G} G bins x {N_C} G-RP bins; Gaia: {n.sum():.4g} sources, "
-          f"{k.sum():.4g} with XP and RV; A23: {n_ab.sum():.4g} giants, {k_ab.sum():.4g} with abundances")
+          f"{k.sum():.4g} with XP and RV; A23 inclusion {k_a23.sum() / n_a23.sum():.3f}; "
+          f"A23: {n_ab.sum():.4g} giants, {k_ab.sum():.4g} with abundances")
+
+#####################################
+###### 2b. PARALLAX CUT #############
+#####################################
+# The sample requires parallax / parallax_error > 4 (A23 Table 2). The parallax error depends on G, but
+# parallax / error = (1/d) / sigma depends on G and distance, so the cut is modelled as P(G, d). The previous model
+# applied it as a step, 1/d > 4 sigma(G), with sigma(G) from the Gaia performance formula, which
+# underestimates the catalogue errors of giants by x1.5-2.5 at G < 13 and has no scatter. Instead, from the
+# histogram h(G, sigma) of parallax errors of all Gaia sources with giant-like colours,
+#     P(G, d) = sum_sigma h(G, sigma) Phi((1/d + ZP) / sigma - 4) / sum_sigma h(G, sigma)      (ZP = 0, see PLX_ZP)
+# i.e. the fraction of real Gaia sources of that G that would pass the cut if they were at distance d, including
+# the noise on the observed parallax (Phi); sources without a parallax count as failing; P = 1 for G < PLX_G_BRIGHT.
+# Distance estimates of the sources themselves are not used, since for faint stars they depend on the same parallax.
+
+def load_plx_hist(counts_dir = PLX_COUNTS_DIR):
+    # returns h with shape (2 halves, N_G, PLX_NS + 1); the last bin holds sources without a parallax and
+    # sigma above the grid (both fail the cut at any distance of interest), errors below the grid go to bin 0
+    n_chunks = 12 * 4**CHUNK_LEVEL
+    missing = [cc for cc in range(n_chunks) if not os.path.exists(f"{counts_dir}/chunk_{cc:03d}.csv")]
+    if missing:
+        raise RuntimeError(f"{len(missing)} parallax chunks missing (e.g. {missing[:5]}); "
+                           f"run download_counts(query = plx_chunk_query, counts_dir = PLX_COUNTS_DIR)")
+    df = pd.concat([pd.read_csv(f"{counts_dir}/chunk_{cc:03d}.csv") for cc in range(n_chunks)], ignore_index = True)
+    df = df[(df["ig"] >= 0) & (df["ig"] < N_G)]
+    isig = np.clip(df["isig"].fillna(PLX_NS).values, 0, PLX_NS).astype(int)
+    h = np.zeros((2, N_G, PLX_NS + 1))
+    np.add.at(h, (df["half"].values, df["ig"].values, isig), df["n"].values)
+    return h
+
+def plx_table(h, sigma_g = PLX_SIGMA_G, zp = PLX_ZP, cut = PLX_CUT, d = PLX_D, g_bright = PLX_G_BRIGHT):
+    # P(G bin, d) from a histogram h (N_G, PLX_NS + 1); 1 for G bins brighter than g_bright
+    from scipy.special import ndtr
+    if sigma_g:
+        h = gaussian_filter1d(h, sigma_g, axis = 0, mode = "nearest")
+    sig = 10**(PLX_S_LO + PLX_DS * (np.arange(PLX_NS) + 0.5)) # mas, bin centres
+    pass_d = ndtr((1. / d[None, :] + zp) / sig[:, None] - cut)  # (PLX_NS, n_d)
+    P = (h[:, :PLX_NS] @ pass_d) / h.sum(axis = 1, keepdims = True)
+    P[g_mid < g_bright] = 1.
+    return P
+
+def build_plx():
+    h = load_plx_hist()
+    P = plx_table(h.sum(axis = 0))
+    np.savez_compressed(PLX_FILE, plx_P = P.astype(np.float32), plx_d = PLX_D, g_edges = g_edges, h = h.sum(axis = 0),
+                        sigma_g = PLX_SIGMA_G, zp = PLX_ZP, cut = PLX_CUT, colours = (PLX_C_LO, PLX_C_HI))
+    print(f"saved {PLX_FILE}: {h.sum():.4g} sources with {PLX_C_LO} < G-RP < {PLX_C_HI}, "
+          f"{h[..., PLX_NS].sum() / h.sum():.4f} without a parallax")
 
 #####################################
 ###### 3. LOOKUP ####################
 #####################################
 
-def load_sf(path = SF_FILE, factors = False):
-    # factors = True also loads the two factors (sf_xprv, sf_ab) and the counts, for diagnostics
+def load_sf(path = SF_FILE, factors = False, plx_path = PLX_FILE):
+    # factors = True also loads the factors (sf_xprv, sf_a23, sf_ab) and the counts, for diagnostics. The parallax
+    # cut table P(G, d) (section 2b) is added from plx_path.
     f = np.load(path)
     keys = ["sf", "g_edges", "c_edges"] + (["sf_xprv", "sf_ab", "n", "k", "n_ab", "k_ab"] if factors else [])
     sf = {key: f[key] for key in keys}
+    # maps built before the A23 factor lack it: then sf = sf_xprv * sf_ab
+    sf["sf_a23_included"] = "sf_a23" in f.files
+    if factors and sf["sf_a23_included"]:
+        sf.update({key: f[key] for key in ["sf_a23", "n_a23", "k_a23"]})
     sf["nside"] = 2**int(f["hp_level"])
     if not (bool(f["nest"]) and str(f["frame"]) == "icrs"):
         raise ValueError(f"{path}: expected a nested ICRS healpix map")
+
+    fp = np.load(plx_path)
+    sf["plx_P"], sf["plx_d"], sf["plx_g_edges"] = fp["plx_P"], fp["plx_d"], fp["g_edges"]
     return sf
 
 def sf_pixels(sf, l, b):
@@ -317,7 +456,8 @@ def sf_pixels(sf, l, b):
 def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf"):
     # Selection probability at sky position (l, b) for a star with apparent G and G - RP (extinction included).
     # Nearest healpixel; bilinear interpolation between bin centres in (G, G - RP). ipix (from sf_pixels) can be
-    # passed to skip the coordinate transform. key = "sf_xprv" / "sf_ab" looks up one factor (load_sf(factors = True)).
+    # passed to skip the coordinate transform. key = "sf_xprv" / "sf_a23" / "sf_ab" looks up one factor
+    # (load_sf(factors = True)).
     if ipix is None:
         ipix = sf_pixels(sf, l, b)
     G, G_RP = np.atleast_1d(G).astype(float), np.atleast_1d(G_RP).astype(float)
@@ -335,7 +475,7 @@ def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf"):
            (1 - wg) * wc * s[ipix, ig, ic + 1] + wg * wc * s[ipix, ig + 1, ic + 1])
 
     # outside the G range of the map S is unknown, so return 0 rather than the edge value (the model's own cuts,
-    # G < 16 and BP < 16.5, keep it inside anyway); colours are clamped, since giant colours lie inside the grid
+    # 6 < G < 16 and BP < 16.5, keep it inside anyway); colours are clamped, since giant colours lie inside the grid
     bad = ~(np.isfinite(G) & np.isfinite(G_RP)) | (G < sf["g_edges"][0]) | (G > sf["g_edges"][-1])
     out[bad] = 0
     return out
@@ -344,14 +484,20 @@ def sf_lookup(sf, l, b, G, G_RP, ipix = None, key = "sf"):
 ###### 4. MODEL SIDE ################
 #####################################
 
-# parallax / error from G_obs (via https://gea.esac.esa.int/archive/documentation/GEDR3/Data_processing/chap_simulated/sec_cu2GOG/ssec_cu2errmod.html)
-def G_to_plxerr(G):
-    t1 = np.repeat(10 ** (0.4 * (12-15)), len(G))
-    t2 = 10 ** (0.4 * (G - 15))
-
-    z = np.max(np.array([t1, t2]), axis = 0)
-
-    return 1e-3 * np.sqrt((40 + 800 * z + 30 * z**2))
+def plx_prob(sf, dist_kpc, G_obs):
+    # P(parallax / parallax_error > 4) at true distance d and observed G: bilinear in (G, log d) in the table of
+    # section 2b; 0 beyond the far end of the distance grid, the nearest value before its near end
+    P, d_grid, edges = sf["plx_P"], sf["plx_d"], sf["plx_g_edges"]
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    tg = np.clip(np.nan_to_num((np.atleast_1d(G_obs) - centres[0]) / (centres[1] - centres[0])), 0, len(centres) - 1)
+    ig = np.minimum(np.floor(tg).astype(int), len(centres) - 2); wg = tg - ig
+    ld = np.log(d_grid)
+    td = np.clip((np.log(np.atleast_1d(dist_kpc)) - ld[0]) / (ld[1] - ld[0]), 0, len(ld) - 1)
+    jd = np.minimum(np.floor(td).astype(int), len(ld) - 2); wd = td - jd
+    out = ((1 - wg) * (1 - wd) * P[ig, jd] + wg * (1 - wd) * P[ig + 1, jd] +
+           (1 - wg) * wd * P[ig, jd + 1] + wg * wd * P[ig + 1, jd + 1])
+    out[np.atleast_1d(dist_kpc) > d_grid[-1]] = 0
+    return out
 
 def pre_cuts(G_abs, BP_abs, dm, Teff, logg, W1_abs, BP_lim = 16.5):
     # sample cuts that extinction can only make stricter: evaluated without extinction, so that the extinction (and
@@ -363,21 +509,22 @@ def pre_cuts(G_abs, BP_abs, dm, Teff, logg, W1_abs, BP_lim = 16.5):
             (W1_abs > -0.3 - 0.006 * (5500 - Teff)) &
             (W1_abs > -0.01 * (5300 - Teff)))
 
-# deterministic sample cuts C on observed (reddened) magnitudes, as in 2-format-data.py
-def sample_cuts(dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, BP_lim = 16.5):
-    plx = 1 / dist_kpc
-    plx_over_err = plx / G_to_plxerr(G_obs)
-
-    sel_mask = ((G_obs < 16) &
+# sample cuts C on observed (reddened) magnitudes, as in 2-format-data.py: the probability (0 ... 1) that a star
+# passes them all. The parallax cut is probabilistic, P(parallax / error > 4 | G_obs, d) from plx_prob (table of
+# section 2b, in sf); all other cuts are deterministic (0 or 1).
+def sample_cuts(sf, dist_kpc, G_obs, BP_obs, logg, Teff, W1_obs, W1_abs, W2_obs, BP_lim = 16.5):
+    sel_mask = ((G_obs > 6) &      # bright limit of the S map
+                (G_obs < 16) &
                 (BP_obs < BP_lim) &
-                (plx_over_err > 4) &
                 (Teff < 5200) &
                 (logg < 3.5) &
                 (W1_abs > -0.3 - 0.006 * (5500 - Teff)) &
                 (W1_abs > -0.01 * (5300 - Teff)) &
                 (G_obs - W2_obs < 0.2 + 0.77 * (BP_obs - W1_obs)))
 
-    return sel_mask
+    p = sel_mask.astype(float)
+    p[sel_mask] *= plx_prob(sf, dist_kpc[sel_mask], G_obs[sel_mask])
+    return p
 
 def metal_poor_veto(mh, circ, BP_obs):
     # V: problematic stars, metal-poor near-circular faint stars are removed from the model (and the data)
@@ -421,11 +568,12 @@ def selection_function(X_EEP_weight, iso, sf, ext_func, return_ext = False, E = 
     W1_obs = W1_abs + dm + A_W1
     W2_obs = W2_abs + dm + A_W2
 
-    # C: deterministic cuts; S: measured map at the reddened (G, G - RP), only where C passes
+    # C: probability of passing the sample cuts (parallax cut probabilistic, the others 0 or 1); S: measured map at
+    # the reddened (G, G - RP), only where C > 0
     sf1, sf2 = np.zeros(len(l)), np.zeros(len(l))
-    sf1[pre_sf] = sample_cuts(dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf])
+    sf1[pre_sf] = sample_cuts(sf, dist_kpc[pre_sf], G_obs[pre_sf], BP_obs[pre_sf], logg[pre_sf], Teff[pre_sf], W1_obs[pre_sf], W1_abs[pre_sf], W2_obs[pre_sf])
     sel = pre_sf & (sf1 > 0)
-    ipix = X_EEP_weight[sel, 6].astype(int) if X_EEP_weight.shape[1] > 6 else None # column 6 from angles_utils.get_pos_eep
+    ipix = X_EEP_weight[sel, 6].astype(int) if X_EEP_weight.shape[1] > 6 else sf_pixels(sf, l[sel], b[sel]) # column 6 from angles_utils.get_pos_eep
     sf2[sel] = sf_lookup(sf, l[sel], b[sel], G_obs[sel], G_obs[sel] - RP_obs[sel], ipix = ipix)
 
     # V: problematic stars
@@ -451,11 +599,12 @@ def old_bp_lookup(l, b, BP_obs, BP_lim = 16.5, path = OLD_BP_SF):
 #####################################
 ###### 5. VALIDATION ################
 #####################################
-# Both factors are built from one random half of their counts and tested on the other half, so the tests are
-# out-of-sample (Gaia halves: MOD(random_index, 2); A23 table halves: seeded random split):
+# All factors are built from one random half of their counts and tested on the other half, so the tests are
+# out-of-sample (Gaia halves: MOD(random_index, 2), also for the A23 inclusion counts; A23 table halves: seeded random split):
 #   1. smoothing choice: held-out binomial log-likelihood over a grid of settings per factor (GRIDS),
 #      among settings whose held-out pulls show no coherent per-pixel bias (std < 1.15 in every region) and, for
-#      the XP+RV factor, whose bias at a known sharp RVS cutoff (injection) is below 5%
+#      the XP+RV factor, whose bias at a known sharp RVS cutoff (injection) is below 5%, and for the A23 inclusion
+#      factor, whose held-out calibration at low S is within 20% in every region
 #   2. calibration: predicted vs observed selected fraction, per Galactic region, per factor
 #   3. pulls: normalised residuals of held-out counts, per region and on the sky, per factor
 #   4. injection (XP+RV factor): recover a known selection function (smooth, and one with a sharp G-dependent
@@ -473,7 +622,8 @@ DIAGNOSTICS_DIR = "plots/sf_diagnostics"
 # tests are scored where the model actually queries the map: G < 16 (model cut) and giant colours incl. reddening
 DOMAIN = (g_mid[:, None] < 16) & (c_mid[None, :] > 0.3) & (c_mid[None, :] < 3.0)
 
-FACTORS = {"xprv": "XP + RV factor (Gaia archive)", "ab": "abundance factor (A23 + AspGap)"}
+FACTORS = {"xprv": "XP + RV factor (Gaia archive)", "ab": "abundance factor (A23 + AspGap)",
+           "a23": "A23 inclusion factor (CatWISE match)"}
 
 # Galactic regions, assigned by healpixel centre
 _ra, _dec = hp.pix2ang(2**HP_LEVEL, np.arange(N_PIX), nest = True, lonlat = True)
@@ -490,11 +640,12 @@ def loglike(sf, n, k, mask):
     ll = k * np.log(p) + (n - k) * np.log(1 - p)
     return ll[:, mask].sum()
 
-EMPTY_AB = None # global abundance completeness; set from the counts in run_validation
+EMPTY = {} # global abundance completeness and A23 inclusion ("ab", "a23"); set from the counts in run_validation
 
 # smoothing grids searched per factor; axes are (panel, rows, columns) of the choice figure
 GRIDS = {"xprv": [("alpha", [1, 3, 10]), ("sigma_plateau", [0, 1, 2, 3]), ("sigma_tail", [0, 0.5, 1])],
-         "ab":   [("alpha", [1, 3, 10, 30, 100]), ("sigma_g", [0, 0.5, 1, 1.5, 2, 3, 4, 6]), ("sigma_c", [0, 0.5, 1, 2, 3])]}
+         "ab":   [("alpha", [1, 3, 10, 30, 100]), ("sigma_g", [0, 0.5, 1, 1.5, 2, 3, 4, 6]), ("sigma_c", [0, 0.5, 1, 2, 3])],
+         "a23":  [("alpha", [1, 3, 10, 30]), ("sigma_g", [0, 1, 2, 3, 4]), ("sigma_c", [0, 0.5, 1, 2])]}
 LABELS = {"alpha": r"$\alpha$", "sigma_plateau": r"$\sigma_{G}$ on the plateau [bins]", "sigma_tail": r"$\sigma_{G}$ after the monotone fit [bins]",
           "sigma_g": r"$\sigma_G$ [bins of 0.1 mag]", "sigma_c": r"$\sigma_{G-RP}$ [bins of 0.1 mag]"}
 
@@ -502,13 +653,19 @@ def smooth(n, k, choice, tag):
     # build one factor with the given settings, exactly as build_sf does
     if tag == "xprv":
         return xprv_factor(n, k, choice["sigma_plateau"], choice["sigma_tail"], choice["alpha"])
-    empty = EMPTY_AB if EMPTY_AB is not None else k.sum() / n.sum()
+    empty = EMPTY.get(tag, k.sum() / n.sum())
     return smooth_sf(n, k, choice["sigma_g"], choice["sigma_c"], choice["alpha"], empty = empty)
 
 # ---------------------------------------------------------------- 1. smoothing choice by held-out likelihood
 LOW_S = (0.02, 0.3)    # where 1/S mass weights are large (shown in the calibration zoom)
 EDGE_BIAS_TOL = 0.05   # allowed mean relative bias of S at the RVS cutoff (true S 0.05-0.5), from the injection test
 PULL_TOL = 1.15        # allowed held-out pull std in every Galactic region (1 = pure binomial noise)
+LOW_S_TOL = 0.2        # A23 factor (check_low_s): allowed held-out |obs/pred - 1| at S in LOW_S, in every region with
+                       # >= LOW_S_MIN held-out sources there. A23 inclusion has sharp edges of its own (it falls steeply
+                       # at G < 9, WISE saturation, and at G ~ 14-15 in crowded fields), which strong G smoothing blurs:
+                       # likelihood alone chose sigma_G = 3-4, which overpredicts low S by 50-60%. Not applied to the
+                       # abundance factor, whose low-S cells hold ~0.03% of sources (the test would only chase noise).
+LOW_S_MIN = 1000
 
 def sharp_edge_truth(n, k, seed = 3):
     # Known selection function with a sharp (0.05 mag) G cutoff whose position varies from pixel to pixel by
@@ -526,17 +683,29 @@ def edge_bias(sf_rec, truth, n):
     m = DOMAIN[None] & (n > 0) & (truth > 0.05) & (truth < 0.5)
     return np.average((sf_rec / truth - 1)[m], weights = n[m])
 
-def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
+def low_s_bias(sf_a, n_b, k_b):
+    # largest held-out |observed / predicted - 1| among cells with predicted S in LOW_S, over the Galactic regions
+    # with at least LOW_S_MIN held-out sources there (the zoom row of the calibration figure)
+    worst = 0.
+    for pm in REGIONS.values():
+        p, nb, kb = sf_a[pm][:, DOMAIN], n_b[pm][:, DOMAIN], k_b[pm][:, DOMAIN]
+        low = (p >= LOW_S[0]) & (p < LOW_S[1])
+        if nb[low].sum() >= LOW_S_MIN:
+            worst = max(worst, abs(kb[low].sum() / (nb * p)[low].sum() - 1))
+    return worst
+
+def choose_smoothing(n, k, tag, check_edge, check_low_s = False, plot_dir = VALIDATION_DIR):
     # Maximise the two-fold held-out likelihood, among settings with no coherent per-pixel bias (held-out pull std
     # below PULL_TOL in every region) and, for the XP+RV factor (check_edge), bias below EDGE_BIAS_TOL at a known
     # sharp cutoff. Likelihood alone favours smoothing along G and strong sky shrinkage, which lower noise in
     # well-populated bins but blur the RVS magnitude cutoff and overpredict S just beyond it, where the mass
-    # weights 1/S are largest. The abundance factor has no sharp edge.
+    # weights 1/S are largest. The A23 factor (check_low_s) gets a direct check instead: held-out calibration at low S.
+    # The abundance factor has no sharp edge.
     import matplotlib.pyplot as plt
     (pa, va), (pr, vr), (pc, vc) = GRIDS[tag]
     n_test = n[:, :, DOMAIN].sum()
     shape = (len(va), len(vr), len(vc))
-    dll, bias, pstd = np.zeros(shape), np.zeros(shape), np.zeros(shape)
+    dll, bias, pstd, lows = np.zeros(shape), np.zeros(shape), np.zeros(shape), np.zeros(shape)
     if check_edge:
         truth = sharp_edge_truth(n, k)
         k_inj = np.random.default_rng(4).binomial(n[0].astype(np.int64), truth).astype(np.float32)
@@ -545,22 +714,27 @@ def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
             for jj, c in enumerate(vc):
                 choice = {pa: a, pr: r, pc: c}
                 for train in (0, 1): # two-fold: fit on one half, score on the other
-                    dll[aa, ii, jj] += loglike(smooth(n[train], k[train], choice, tag), n[1 - train], k[1 - train], DOMAIN)
+                    sf_train = smooth(n[train], k[train], choice, tag)
+                    dll[aa, ii, jj] += loglike(sf_train, n[1 - train], k[1 - train], DOMAIN)
+                    if check_low_s and train == 0:
+                        lows[aa, ii, jj] = low_s_bias(sf_train, n[1], k[1])
                 pstd[aa, ii, jj] = max_region_pull_std(pull_values(n, k, choice, tag))
                 if check_edge:
                     bias[aa, ii, jj] = edge_bias(smooth(n[0], k_inj, choice, tag), truth, n[0])
         print(f"[{tag}] {pa} = {a} done", flush = True)
 
     base = dll[0, 0, 0] # first grid point: weakest shrinkage, least smoothing
-    allowed = (np.abs(bias) < EDGE_BIAS_TOL) & (pstd < PULL_TOL)
+    allowed = (np.abs(bias) < EDGE_BIAS_TOL) & (pstd < PULL_TOL) & (lows < LOW_S_TOL)
     if not allowed.any():
-        raise RuntimeError(f"[{tag}] no setting has cutoff bias below {EDGE_BIAS_TOL:.0%} and pulls below {PULL_TOL}")
+        raise RuntimeError(f"[{tag}] no setting has cutoff bias below {EDGE_BIAS_TOL:.0%}, low-S bias below {LOW_S_TOL:.0%} "
+                           f"and pulls below {PULL_TOL}")
     best = np.unravel_index(np.where(allowed, dll, -np.inf).argmax(), dll.shape)
     best_unconstrained = np.unravel_index(dll.argmax(), dll.shape)
     as_choice = lambda ix: {pa: va[ix[0]], pr: vr[ix[1]], pc: vc[ix[2]]}
     choice = as_choice(best)
     print(f"[{tag}] likelihood-only optimum: {as_choice(best_unconstrained)}, cutoff bias {bias[best_unconstrained]:+.1%}, "
-          f"max pull std {pstd[best_unconstrained]:.2f}; chosen: {choice}, cutoff bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}")
+          f"max pull std {pstd[best_unconstrained]:.2f}, max low-S bias {lows[best_unconstrained]:.1%}; chosen: {choice}, "
+          f"cutoff bias {bias[best]:+.1%}, max pull std {pstd[best]:.2f}, max low-S bias {lows[best]:.1%}")
 
     fig, axes = plt.subplots(1, len(va), figsize = (3.4 * len(va), 3.3), sharey = True)
     scale = 1e3 / n_test
@@ -578,7 +752,8 @@ def choose_smoothing(n, k, tag, check_edge, plot_dir = VALIDATION_DIR):
     np.atleast_1d(axes)[0].set_ylabel(LABELS[pr])
     fig.colorbar(im, ax = axes, label = r"held-out $\Delta\ln L$ per source [$10^{-3}$]", shrink = 0.8)
     fig.suptitle(f"Smoothing choice, {FACTORS[tag]}: held-out likelihood (higher is better)"
-                 + f"; x = fails pull" + (" or cutoff-bias" if check_edge else "") + " test; star = chosen")
+                 + f"; x = fails pull" + (" or cutoff-bias" if check_edge else "") + (" or low-S calibration" if check_low_s else "")
+                 + " test; star = chosen")
     plt.savefig(f"{plot_dir}/1_smoothing_choice_{tag}.png", dpi = 150, bbox_inches = "tight")
     plt.close()
     gain = (dll[best] - base) / n_test
@@ -716,24 +891,27 @@ def injection(n, k, choice, seed = 1, plot_dir = VALIDATION_DIR):
     return out
 
 # ---------------------------------------------------------------- maps and curves for the report
-def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, plot_dir = VALIDATION_DIR):
+def maps_and_curves(n, k, n_ab, k_ab, n_a23, k_a23, choice, choice_ab, choice_a23, plot_dir = VALIDATION_DIR):
     import matplotlib.pyplot as plt
     sf_x = smooth(n.sum(axis = 0), k.sum(axis = 0), choice, "xprv")
     sf_ab = smooth(n_ab.sum(axis = 0), k_ab.sum(axis = 0), choice_ab, "ab")
+    sf_a23 = smooth(n_a23.sum(axis = 0), k_a23.sum(axis = 0), choice_a23, "a23")
     # raw fraction only where a bin holds >= 20 sources (grey elsewhere): at high latitude a 0.1 x 0.1 mag bin often
     # holds a single source, and the smoothed map relies on the sky shrinkage there
     raw = np.where(n.sum(axis = 0) >= 20, k.sum(axis = 0) / np.maximum(n.sum(axis = 0), 1), hp.UNSEEN)
     refs = [(13.0, 1.0, "G=13.0, G-RP=1.0"), (15.0, 1.0, "G=15.0, G-RP=1.0"), (15.5, 1.6, "G=15.5, G-RP=1.6 (reddened)")]
-    fig = plt.figure(figsize = (16, 9))
+    fig = plt.figure(figsize = (20, 9))
     for ii, (G, c, lab) in enumerate(refs):
         ig, ic = np.searchsorted(g_edges, G) - 1, np.searchsorted(c_edges, c) - 1
-        hp.mollview(raw[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 1),
+        hp.mollview(raw[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 1),
                     title = f"raw k/n, bins with >= 20 sources\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_x[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 2),
+        hp.mollview(sf_x[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 2),
                     title = f"smoothed XP+RV factor\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 3),
+        hp.mollview(sf_a23[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 3),
+                    title = f"A23 inclusion factor\n{lab}", cbar = ii == 2)
+        hp.mollview(sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 4),
                     title = f"abundance factor\n{lab}", cbar = ii == 2)
-        hp.mollview(sf_x[:, ig, ic] * sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 4, 4 * ii + 4),
+        hp.mollview(sf_x[:, ig, ic] * sf_a23[:, ig, ic] * sf_ab[:, ig, ic], nest = True, coord = ["C", "G"], min = 0, max = 1, sub = (3, 5, 5 * ii + 5),
                     title = f"total S\n{lab}", cbar = ii == 2)
     plt.savefig(f"{plot_dir}/5_sky_maps.png", dpi = 150, bbox_inches = "tight")
     plt.close()
@@ -741,11 +919,13 @@ def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, plot_dir = VALIDATION_D
     # S vs G at representative sky positions: line = built from half A, points = held-out half B
     sf_a = smooth(n[0], k[0], choice, "xprv")
     sf_ab_a = smooth(n_ab[0], k_ab[0], choice_ab, "ab")
+    sf_a23_a = smooth(n_a23[0], k_a23[0], choice_a23, "a23")
     places = [("north Galactic pole", 0, 88), ("anticentre plane", 180, 1), ("inner disk", 25, 2), ("bulge window", 1, -6)]
-    fig, axes = plt.subplots(2, 4, figsize = (16, 7.5), sharey = True, sharex = True)
+    fig, axes = plt.subplots(3, 4, figsize = (16, 11), sharey = True, sharex = True)
     for col, (name, l, b) in enumerate(places):
         ip = sf_pixels({"nside": 2**HP_LEVEL}, l, b)[0]
-        for row, (nn, kk, ss, what) in enumerate([(n, k, sf_a, "XP+RV factor"), (n_ab, k_ab, sf_ab_a, "abundance factor")]):
+        for row, (nn, kk, ss, what) in enumerate([(n, k, sf_a, "XP+RV factor"), (n_a23, k_a23, sf_a23_a, "A23 inclusion factor"),
+                                                   (n_ab, k_ab, sf_ab_a, "abundance factor")]):
             ax = axes[row, col]
             for c, colr in zip([0.8, 1.2, 1.8, 2.4], ["C0", "C1", "C2", "C3"]):
                 ic = np.searchsorted(c_edges, c) - 1
@@ -757,14 +937,14 @@ def maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, plot_dir = VALIDATION_D
             ax.set(xlim = (8, 16.5), ylim = (-0.02, 1.05))
             if row == 0:
                 ax.set_title(f"{name} (l={l}, b={b})")
-            if row == 1:
+            if row == 2:
                 ax.set_xlabel("G")
             if col == 0:
                 ax.set_ylabel(f"{what}\nline: half A, points: half B")
     axes[0, 0].legend(fontsize = 8, frameon = False, loc = "lower left")
     plt.savefig(f"{plot_dir}/6_curves.png", dpi = 150, bbox_inches = "tight")
     plt.close()
-    return sf_x * sf_ab
+    return sf_x * sf_a23 * sf_ab
 
 # ---------------------------------------------------------------- 5. real stars vs the previous BP-only SF
 def old_bp_sf():
@@ -840,16 +1020,129 @@ def real_stars(sample_path, sf_best, plot_dir = VALIDATION_DIR):
                 frac_below_005_old_absb_lt5 = round(float(np.mean(s_old[absb < 5] < 0.05)), 4),
                 frac_below_005_new_absb_lt5 = round(float(np.mean(s_new[absb < 5] < 0.05)), 4))
 
+# parallax error from G_obs, Gaia performance formula (via https://gea.esac.esa.int/archive/documentation/GEDR3/Data_processing/chap_simulated/sec_cu2GOG/ssec_cu2errmod.html);
+# the previous parallax cut was the step 1/d > 4 G_to_plxerr(G). For comparison in plx_validation only, not used by the model.
+def G_to_plxerr(G):
+    t1 = np.repeat(10 ** (0.4 * (12-15)), len(G))
+    t2 = 10 ** (0.4 * (G - 15))
+
+    z = np.max(np.array([t1, t2]), axis = 0)
+
+    return 1e-3 * np.sqrt((40 + 800 * z + 30 * z**2))
+
+def plx_validation(plot_dir = VALIDATION_DIR, sample_path = "data/gaia_data/clean_table.parquet"):
+    # 1. P(G, d) for a few G and the old step; 2. the table from one random half against the other; 3. a red clump
+    #    giant against distance; 4. P at the stars of the sample (all passed the cut, so P should not be ~ 0)
+    import matplotlib.pyplot as plt
+    os.makedirs(plot_dir, exist_ok = True)
+    h = load_plx_hist()
+    P0, P1, P = plx_table(h[0]), plx_table(h[1]), plx_table(h.sum(axis = 0))
+    fig, axes = plt.subplots(1, 2, figsize = (11, 4))
+    for ii, G in enumerate([8, 10, 12, 13, 14, 15, 15.9]):
+        ig = int((G - G_LO) / DG)
+        axes[0].plot(PLX_D, P[ig], color = f"C{ii}", label = f"G = {G}")
+        axes[0].plot(PLX_D, (1 / PLX_D / G_to_plxerr(np.full(len(PLX_D), G)) > PLX_CUT), color = f"C{ii}", ls = "--", lw = 0.8)
+    axes[0].set_xlim(0, PLX_D[-1]); axes[0].set_xlabel("true distance [kpc]"); axes[0].set_ylabel(f"P(parallax / error > {PLX_CUT})")
+    axes[0].set_title("empirical (solid) vs Gaia performance step (dashed)"); axes[0].legend(fontsize = 7)
+    G_rc = 0.44 + 5 * np.log10(PLX_D * 1e3) - 5
+    ok = G_rc < 16
+    axes[1].plot(PLX_D[ok], plx_prob({"plx_P": P, "plx_d": PLX_D, "plx_g_edges": g_edges}, PLX_D[ok], G_rc[ok]), label = "empirical")
+    axes[1].plot(PLX_D[ok], (1 / PLX_D / G_to_plxerr(G_rc) > PLX_CUT)[ok], "k--", label = "Gaia performance (old)")
+    axes[1].set_xlabel("distance [kpc]"); axes[1].set_title("red clump (M_G = 0.44), no extinction"); axes[1].legend(fontsize = 7)
+    plt.savefig(f"{plot_dir}/6_plx_prob.png", dpi = 140, bbox_inches = "tight"); plt.close()
+
+    t = pd.read_parquet(sample_path, columns = ["phot_g_mean_mag", "d_kpc"])
+    p_star = plx_prob({"plx_P": P, "plx_d": PLX_D, "plx_g_edges": g_edges}, t["d_kpc"].values, t["phot_g_mean_mag"].values)
+    old = 1 / t["d_kpc"].values / G_to_plxerr(t["phot_g_mean_mag"].values) > PLX_CUT
+    out = dict(max_abs_half_diff = float(np.max(np.abs(P0 - P1))), sample_frac_P_below_005 = float(np.mean(p_star < 0.05)),
+               sample_frac_old_step_0 = float(np.mean(~old)), sample_median_P = float(np.median(p_star)))
+    print(out)
+    return out
+
+def load_plx_pix_hist(counts_dir = PLX_PIX_DIR):
+    # per-pixel histograms, shape (12 * 4**PLX_PIX_LEVEL, N_G, PLX_NS + 1), binned as in load_plx_hist
+    n_chunks = 12 * 4**CHUNK_LEVEL
+    missing = [cc for cc in range(n_chunks) if not os.path.exists(f"{counts_dir}/chunk_{cc:03d}.csv")]
+    if missing:
+        raise RuntimeError(f"{len(missing)} per-pixel parallax chunks missing (e.g. {missing[:5]}); "
+                           f"run download_counts(query = plx_pix_chunk_query, counts_dir = PLX_PIX_DIR)")
+    dfs = [pd.read_csv(f"{counts_dir}/chunk_{cc:03d}.csv") for cc in range(n_chunks)]
+    if max(len(df) for df in dfs) >= 50000:
+        raise RuntimeError("a per-pixel parallax chunk hit the 50000-row archive limit; it is truncated")
+    df = pd.concat(dfs, ignore_index = True)
+    df = df[(df["ig"] >= 0) & (df["ig"] < N_G)]
+    isig = np.clip(df["isig"].fillna(PLX_NS).values, 0, PLX_NS).astype(int)
+    h = np.zeros((12 * 4**PLX_PIX_LEVEL, N_G, PLX_NS + 1), dtype = np.float32)
+    np.add.at(h, (df["ipix"].values, df["ig"].values, isig), df["n"].values)
+    return h
+
+def plx_sky_test(plot_dir = VALIDATION_DIR, sample_path = "data/gaia_data/clean_table.parquet"):
+    # How much does ignoring the sky dependence of the parallax errors matter? The "truth" is the table built from
+    # each level-PLX_PIX_LEVEL pixel's own histogram (P_pix); the model uses the all-sky table (P_all, from the sum
+    # of the same histograms). Both are evaluated at the (pixel, G, d) of the sample stars, as a realistic
+    # distribution of where stars sit; the sample stars passed the cut, so this weights towards P ~ 1 and is a
+    # lower limit on the size of the effect where P is small.
+    import matplotlib.pyplot as plt
+    os.makedirs(plot_dir, exist_ok = True)
+    h = load_plx_pix_hist()
+    P_all = plx_table(h.sum(axis = 0).astype(np.float64))
+    n_pix = h.shape[0]
+    P_pix = np.empty((n_pix, N_G, len(PLX_D)), dtype = np.float32)
+    for pp in range(n_pix):
+        if h[pp].sum() > 0:
+            # bins with < 30 sources take the all-sky value (no information)
+            P_pix[pp] = np.where(h[pp].sum(axis = 1, keepdims = True) >= 30, plx_table(h[pp].astype(np.float64) + 1e-12), P_all)
+        else:
+            P_pix[pp] = P_all
+
+    t = pd.read_parquet(sample_path, columns = ["ra", "dec", "l", "b", "phot_g_mean_mag", "d_kpc"])
+    G, d = t["phot_g_mean_mag"].values, t["d_kpc"].values
+    ip = hp.ang2pix(2**PLX_PIX_LEVEL, t["ra"].values, t["dec"].values, nest = True, lonlat = True)
+    ig = np.clip(np.floor((G - G_LO) / DG).astype(int), 0, N_G - 1)
+    jd = np.clip(np.searchsorted(PLX_D, d), 0, len(PLX_D) - 1)
+    p_all, p_pix = P_all[ig, jd], P_pix[ip, ig, jd]
+
+    lw = np.where(t["l"].values > 180, t["l"].values - 360, t["l"].values)
+    absb = np.abs(t["b"].values)
+    regions = {"all": np.ones(len(t), bool), "|b| > 30": absb > 30, "10 < |b| < 30": (absb > 10) & (absb <= 30),
+               "|b| < 10, |l| > 30": (absb <= 10) & (np.abs(lw) > 30), "|b| < 10, |l| < 30": (absb <= 10) & (np.abs(lw) <= 30)}
+    out = {}
+    print("region              | N stars  | sum P_pix / sum P_all, all d  | d > 5 kpc | d > 8 kpc")
+    for name, reg in regions.items():
+        r = [p_pix[reg & (d > dl)].sum() / p_all[reg & (d > dl)].sum() for dl in (0, 5, 8)]
+        out[name] = [round(float(x), 4) for x in r]
+        print(f"{name:20s}| {reg.sum():8d} | {r[0]:.4f}                        | {r[1]:.4f}    | {r[2]:.4f}")
+    rel = np.abs(p_pix - p_all)
+    out["frac_stars_absdP_gt_0.05"] = float(np.mean(rel > 0.05))
+    out["frac_stars_absdP_gt_0.1"] = float(np.mean(rel > 0.1))
+
+    # sky map: per-pixel P at G = 14, at the distance where the all-sky table gives 0.5; and curves for a few pixels
+    ig14 = int((14 - G_LO) / DG)
+    j50 = int(np.argmin(np.abs(P_all[ig14] - 0.5)))
+    fig = plt.figure(figsize = (11, 4))
+    hp.mollview(P_pix[:, ig14, j50], nest = True, coord = ["C", "G"], fig = fig.number, sub = (1, 2, 1), min = 0.2, max = 0.8,
+                title = f"per-pixel P at G = 14, d = {PLX_D[j50]:.1f} kpc (all-sky P = 0.5)", cmap = "RdBu")
+    ax = fig.add_subplot(1, 2, 2)
+    ax.plot(PLX_D, P_all[ig14], "k", lw = 2, label = "all-sky table (model)")
+    q = np.percentile(P_pix[:, ig14], [5, 16, 84, 95], axis = 0)
+    ax.fill_between(PLX_D, q[0], q[3], color = "C0", alpha = 0.2, label = "pixels, 5-95%")
+    ax.fill_between(PLX_D, q[1], q[2], color = "C0", alpha = 0.4, label = "pixels, 16-84%")
+    ax.set_xlim(0, 20); ax.set_xlabel("true distance [kpc]"); ax.set_ylabel(f"P(parallax / error > {PLX_CUT}), G = 14"); ax.legend(fontsize = 7)
+    plt.savefig(f"{plot_dir}/6b_plx_sky.png", dpi = 140, bbox_inches = "tight"); plt.close()
+    print(out)
+    return out
+
 def run_validation(sample_path = "data/gaia_data/clean_table.parquet", plot_dir = VALIDATION_DIR):
     # all of section 5; prints the chosen smoothing and warns if it differs from the settings at the top of this file
-    global EMPTY_AB
     os.makedirs(plot_dir, exist_ok = True)
     n, k = load_counts()
     n_ab, k_ab = load_abundance_counts()
-    EMPTY_AB = k_ab.sum() / n_ab.sum()
+    n_a23, k_a23 = load_a23_counts()
+    EMPTY.update(ab = k_ab.sum() / n_ab.sum(), a23 = k_a23.sum() / n_a23.sum())
 
     choice, gain = choose_smoothing(n, k, "xprv", check_edge = True, plot_dir = plot_dir)
     choice_ab, gain_ab = choose_smoothing(n_ab, k_ab, "ab", check_edge = False, plot_dir = plot_dir)
+    choice_a23 = validate_a23(n_a23, k_a23, plot_dir)
     configured = (dict(alpha = ALPHA, sigma_plateau = SIGMA_PLATEAU, sigma_tail = SIGMA_TAIL),
                   dict(alpha = ALPHA_AB, sigma_g = SIGMA_G_AB, sigma_c = SIGMA_C_AB))
     print("chosen smoothing, XP+RV:", choice, f"(held-out gain {gain * 1e3:.2f}e-3 per source); configured:", configured[0])
@@ -862,9 +1155,25 @@ def run_validation(sample_path = "data/gaia_data/clean_table.parquet", plot_dir 
     print("pull std XP+RV:", pulls(n, k, choice, "xprv", plot_dir))
     print("pull std abundance:", pulls(n_ab, k_ab, choice_ab, "ab", plot_dir))
     print("injection:", injection(n, k, choice, plot_dir = plot_dir))
-    sf_best = maps_and_curves(n, k, n_ab, k_ab, choice, choice_ab, plot_dir)
+    sf_best = maps_and_curves(n, k, n_ab, k_ab, n_a23, k_a23, choice, choice_ab, choice_a23, plot_dir)
     print("real stars:", real_stars(sample_path, sf_best, plot_dir))
-    return choice, choice_ab
+    return choice, choice_ab, choice_a23
+
+def validate_a23(n_a23 = None, k_a23 = None, plot_dir = VALIDATION_DIR):
+    # the A23 inclusion factor alone (part of run_validation): smoothing choice with the low-S calibration check,
+    # calibration and pulls (figures 1-3 with suffix _a23)
+    os.makedirs(plot_dir, exist_ok = True)
+    if n_a23 is None:
+        n_a23, k_a23 = load_a23_counts()
+    EMPTY["a23"] = k_a23.sum() / n_a23.sum()
+    choice_a23, gain_a23 = choose_smoothing(n_a23, k_a23, "a23", check_edge = False, check_low_s = True, plot_dir = plot_dir)
+    configured = dict(alpha = ALPHA_A23, sigma_g = SIGMA_G_A23, sigma_c = SIGMA_C_A23)
+    print("chosen smoothing, A23 inclusion:", choice_a23, f"(held-out gain {gain_a23 * 1e3:.2f}e-3 per source); configured:", configured)
+    if choice_a23 != configured:
+        print("WARNING: held-out optimum for the A23 factor differs from the settings at the top of sf_utils.py")
+    print("calibration A23 inclusion:", calibration(n_a23, k_a23, choice_a23, "a23", plot_dir))
+    print("pull std A23 inclusion:", pulls(n_a23, k_a23, choice_a23, "a23", plot_dir))
+    return choice_a23
 
 #####################################
 ###### 6. DIAGNOSTICS ###############
@@ -1111,9 +1420,16 @@ if __name__ == "__main__":
     if what == "build":
         download_counts()
         build_sf()
+        download_counts(query = plx_chunk_query, counts_dir = PLX_COUNTS_DIR)
+        build_plx()
     elif what == "validate":
         run_validation(*sys.argv[2:3])
+    elif what == "validate_a23":
+        validate_a23()
+    elif what == "validate_plx":
+        plx_validation()
+        plx_sky_test()
     elif what == "diagnostics":
         run_diagnostics()
     else:
-        raise SystemExit("usage: python sf_utils.py [build | validate [sample.parquet] | diagnostics]")
+        raise SystemExit("usage: python sf_utils.py [build | validate [sample.parquet] | validate_a23 | validate_plx | diagnostics]")

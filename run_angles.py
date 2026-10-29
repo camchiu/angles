@@ -77,7 +77,7 @@ done = None
 stat_shape = (nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3)
 gof_shape  = stat_shape + (3,) # chi2 of the 1D angle projections (theta_r, theta_z, theta_phi)
 map_shape  = (nbin_J[0], nbin_J[1], nbin_J[2], NANG ** 3)
-done_shape = (nbin_J[0], nbin_J[1])
+done_shape = (nbin_J[0], nbin_J[1], nbin_J[2])
 
 # run workers
 def open_out(name, dtype, shape):
@@ -116,126 +116,99 @@ def init_worker():
 
     done = np.load(f"output/run{run}/done.npy", mmap_mode="r+")
 
-def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
-    MJi_local   = np.zeros((nbin_J[2], nbin_mh, 3))
-    MJierr_local= np.zeros((nbin_J[2], nbin_mh, 3))
-    MJ_local    = np.zeros((nbin_J[2], nbin_mh, 3))
-    MJerr_local = np.zeros((nbin_J[2], nbin_mh, 3))
-    MJr_local   = np.zeros((nbin_J[2], nbin_mh, 3))
-    MJrerr_local= np.zeros((nbin_J[2], nbin_mh, 3))
+def run_met_bin(ii, jj, kk, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
+    MJi_local   = np.zeros((nbin_mh, 3))
+    MJierr_local= np.zeros((nbin_mh, 3))
+    MJ_local    = np.zeros((nbin_mh, 3))
+    MJerr_local = np.zeros((nbin_mh, 3))
+    MJr_local   = np.zeros((nbin_mh, 3))
+    MJrerr_local= np.zeros((nbin_mh, 3))
 
-    Ndat_local  = np.zeros((nbin_J[2], nbin_mh, 3))
-    SF_local    = np.zeros((nbin_J[2], nbin_mh, 3))
-    GOFchi2_local = np.full((nbin_J[2], nbin_mh, 3, 3), np.nan)
+    Ndat_local  = np.zeros((nbin_mh, 3))
+    SF_local    = np.zeros((nbin_mh, 3))
+    GOFchi2_local = np.full((nbin_mh, 3, 3), np.nan)
 
-    X_local     = np.zeros((nbin_J[2], NANG**3))
-    Y_local     = np.zeros((nbin_J[2], NANG**3))
-    Z_local     = np.zeros((nbin_J[2], NANG**3))
-    VX_local    = np.zeros((nbin_J[2], NANG**3))
-    VY_local    = np.zeros((nbin_J[2], NANG**3))
-    VZ_local    = np.zeros((nbin_J[2], NANG**3))
+    xv_local    = np.zeros((6, NANG**3)) # x, y, z, vx, vy, vz
 
-    for kk in range(nbin_J[2]):
-        # query dust for action
-        action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
-        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG)
+    # query dust for action
+    action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
+    coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
 
-        # save action/angle reprojections
-        if (coord == [0]): # agama failed
-            continue
+    # save action/angle reprojections
+    if (coord == [0]): # agama failed
+        return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, xv_local,
+                MJi_local, MJierr_local, GOFchi2_local)
 
-        else:
-            X_local[kk, :]  = xv_out[:, 0]
-            Y_local[kk, :]  = xv_out[:, 1]
-            Z_local[kk, :]  = xv_out[:, 2]
-            VX_local[kk, :] = xv_out[:, 3]
-            VY_local[kk, :] = xv_out[:, 4]
-            VZ_local[kk, :] = xv_out[:, 5]
-                
-            for mm in range(nbin_mh):
-                for alpha in ["loa", "hia", "gap"]:
-                    # bin values
-                    aa = {"loa": 0, "hia": 1, "gap": 2}[alpha]
+    xv_local[:] = xv_out[:, :6].T
 
-                    # data
-                    T_hist = angles_utils.get_data_fast(ii, jj, kk, mm, alpha, J_vals, J_binning, mh_binning, Jlims, tbin = NANG, plot_cut = 0, plot_angle = 0)
+    for mm in range(nbin_mh):
+        for alpha in ["loa", "hia", "gap"]:
+            # bin values
+            aa = {"loa": 0, "hia": 1, "gap": 2}[alpha]
 
-                    # J_masses rows: initial (created), living, remnant mass; columns: value, error
-                    sf_grid_sum = np.zeros_like(T_hist)
-                    if np.nansum(T_hist) == 0: # no data in bin
-                        J_masses = np.full((3, 2), np.nan)
+            # data
+            T_hist = angles_utils.get_data_fast(ii, jj, kk, mm, alpha, J_vals, J_binning, mh_binning, Jlims, tbin = NANG, plot_cut = 0, plot_angle = 0)
 
-                    else:
-                        # get cached isochrone
-                        isochrone = iso_cache[(mm, alpha)]
+            # J_masses rows: initial (created), living, remnant mass; columns: value, error
+            sf_grid_sum = np.zeros_like(T_hist)
+            if np.nansum(T_hist) == 0: # no data in bin
+                J_masses = np.full((3, 2), np.nan)
 
-                        # model
-                        sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0)
+            else:
+                # get cached isochrone
+                isochrone = iso_cache[(mm, alpha)]
 
-                        if np.nansum(sf_grid_sum) == 0: # data, but the model predicts no stars
-                            J_masses = np.zeros((3, 2))
+                # model
+                sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0)
 
-                        else:
-                            __, J_masses, __, gof = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
-                            GOFchi2_local[kk, mm, aa] = [gof[ax]["chi2"] for ax in range(3)]
+                if np.nansum(sf_grid_sum) == 0: # data, but the model predicts no stars
+                    J_masses = np.zeros((3, 2))
 
-                    MJi_local[kk, mm, aa], MJierr_local[kk, mm, aa] = J_masses[0]
-                    MJ_local[kk, mm, aa], MJerr_local[kk, mm, aa]   = J_masses[1]
-                    MJr_local[kk, mm, aa], MJrerr_local[kk, mm, aa] = J_masses[2]
+                else:
+                    __, J_masses, __, gof = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
+                    GOFchi2_local[mm, aa] = [gof[ax]["chi2"] for ax in range(3)]
 
-                    Ndat_local[kk, mm, aa]   = np.nansum(T_hist)
-                    SF_local[kk, mm, aa]     = np.nansum(sf_grid_sum)
+            MJi_local[mm, aa], MJierr_local[mm, aa] = J_masses[0]
+            MJ_local[mm, aa], MJerr_local[mm, aa]   = J_masses[1]
+            MJr_local[mm, aa], MJrerr_local[mm, aa] = J_masses[2]
+
+            Ndat_local[mm, aa]   = np.nansum(T_hist)
+            SF_local[mm, aa]     = np.nansum(sf_grid_sum)
 
     gc.collect()
-    return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, X_local, Y_local, Z_local, VX_local, VY_local, VZ_local,
+    return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, xv_local,
             MJi_local, MJierr_local, GOFchi2_local)
 
-def create_vals(n_ii, n_jj):
-    # create vals
-    ii_tile = np.repeat(np.arange(0, n_ii), n_jj, axis = 0).reshape(-1, 1)
-    jj_tile = np.tile(np.arange(0, n_jj), (n_ii, 1)).reshape(-1, 1)
-    
-    # populate arrays
-    output = np.hstack([ii_tile, jj_tile])
-    output = [tuple(row) for row in output]
-
-    return output
+def create_vals(n_ii, n_jj, n_kk):
+    # every (Jr, Jz, Jphi) bin as one task
+    return [tuple(idx) for idx in np.ndindex(n_ii, n_jj, n_kk)]
 
 def run_loop(output):
-    ii, jj = output[0], output[1]
+    ii, jj, kk = output
 
-    if done[ii, jj]:
-        return ii, jj
-    
-    print(f"START {ii} {jj}", flush=True)
+    if done[ii, jj, kk]:
+        return ii, jj, kk
 
-    res = run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals)
+    res = run_met_bin(ii, jj, kk, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals)
 
-    MJ[ii, jj]    = res[0]
-    MJerr[ii, jj] = res[1]
-    MJr[ii, jj]   = res[2]
-    MJrerr[ii, jj]= res[3]
+    MJ[ii, jj, kk]    = res[0]
+    MJerr[ii, jj, kk] = res[1]
+    MJr[ii, jj, kk]   = res[2]
+    MJrerr[ii, jj, kk]= res[3]
 
-    Ndat[ii, jj]  = res[4]
-    SF[ii, jj] = res[5]
+    Ndat[ii, jj, kk]  = res[4]
+    SF[ii, jj, kk] = res[5]
 
-    X[ii, jj] = res[6]
-    Y[ii, jj] = res[7]
-    Z[ii, jj] = res[8]
+    X[ii, jj, kk], Y[ii, jj, kk], Z[ii, jj, kk] = res[6][:3]
+    VX[ii, jj, kk], VY[ii, jj, kk], VZ[ii, jj, kk] = res[6][3:]
 
-    VX[ii, jj] = res[9]
-    VY[ii, jj] = res[10]
-    VZ[ii, jj] = res[11]
+    MJi[ii, jj, kk]    = res[7]
+    MJierr[ii, jj, kk] = res[8]
+    GOFchi2[ii, jj, kk] = res[9]
 
-    MJi[ii, jj]    = res[12]
-    MJierr[ii, jj] = res[13]
-    GOFchi2[ii, jj] = res[14]
+    done[ii, jj, kk] = 1
 
-    done[ii, jj] = 1
-
-    print(f"DONE {ii} {jj}", flush=True)
-
-    return ii, jj
+    return ii, jj, kk
 
 if __name__ == "__main__":
     multiprocessing.set_start_method("fork")
@@ -267,11 +240,14 @@ if __name__ == "__main__":
 
     done = open_out("done", np.uint8, done_shape)
 
-    with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20) as pool:
-        loop_vals = create_vals(nbin_J[0], nbin_J[1])
-    
-        for count, (ii, jj) in enumerate(pool.imap_unordered(run_loop, loop_vals), start=1):
-            print(f"Finished {count}/{len(loop_vals)}: {ii} {jj}", flush=True)
+    # tasks are single (Jr, Jz, Jphi) bins, i.e. nbin_J[2] times smaller than the old (Jr, Jz) tasks, so workers are
+    # recycled after nbin_J[2] times as many tasks as before (20) to keep the same memory cadence
+    with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20 * nbin_J[2]) as pool:
+        loop_vals = create_vals(nbin_J[0], nbin_J[1], nbin_J[2])
+
+        for count, (ii, jj, kk) in enumerate(pool.imap_unordered(run_loop, loop_vals), start=1):
+            if count % 1000 == 0 or count == len(loop_vals):
+                print(f"Finished {count}/{len(loop_vals)}: last {ii} {jj} {kk}", flush=True)
         
     # explicit flush before trusting the file on disk
     for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ):

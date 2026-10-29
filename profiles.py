@@ -63,6 +63,11 @@ def make_profiles(run, out_dir = None, n_jr = None, force = False, d = None, geo
             if todo(f"rscale_{name}_mh{k+1}"):
                 save(f"rscale_{name}_mh{k+1}", to_obj_array(pu.calc_rscale(geo, MJ, *err, mh_min = mh_min, mh_max = mh_max, alpha = alpha, n_step = 0.5)))
 
+    ### Coverage diagnostic for the surface mass density (dict, load with allow_pickle = True and .item()) ###
+    for name, mh_min, alpha in [("all", 0, "all"), ("loa", 10, 0), ("hia", 10, 1)]:
+        if todo(f"coverage_{name}"):
+            save(f"coverage_{name}", pu.calc_coverage(geo, MJ, Ndat, MJerr, mh_min = mh_min, mh_max = 25, alpha = alpha, n_step = 0.5))
+
     ### Plot 12: half-mass radius + metallicity gradient ###
     for name, alpha in [("tot", "all"), ("loa", 0), ("hia", 1)]:
         if todo(f"rhalf_{name}"):

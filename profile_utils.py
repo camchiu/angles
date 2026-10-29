@@ -261,6 +261,65 @@ def sigma_at(rscale, r0 = 8.35, unit = 1e-6):
     i = np.argmin(np.abs(rr - r0))
     return sigma[i] * unit, sigma_err[0][i] * unit, sigma_err[1][i] * unit
 
+# Coverage diagnostic for the surface mass density profile (|Z| < 2 kpc): how well is the mass in each annulus constrained?
+# A cell's mass is N_obs / N_pred x (mass per star), so it rests on its N_obs = Ndat observed stars, and a cell with no
+# observed stars gets no mass at all (whether or not it could have been observed). Per annulus this returns
+#  - sigma_cls: Sigma split by the Ndat of the (action, [M/H], alpha) cell the mass comes from (classes from ndat_edges)
+#  - sigma_dat: the observed stars spread over their tori, as a surface density of stars (stars / kpc^2)
+#  - m_per_star: Sigma / sigma_dat, the mean mass carried per observed star (rises where the data run out)
+#  - n_eff: effective number of action cells (summed over [M/H], alpha), (sum w)^2 / sum w^2 with w the mass a cell
+#    puts in the annulus; small n_eff means a few cells set Sigma
+#  - max_frac: largest fraction of the annulus mass that comes from one action cell
+#  - frac_err: Poisson fractional error of the annulus mass (cells independent, all points of a cell correlated)
+def calc_coverage(geo, ds, ndat, ds_poisson = None, mh_min = 0, mh_max = 25, alpha = "all", n_step = 0.5, r_max = 30,
+                  ndat_edges = (1, 2, 10, 100, np.inf)):
+    Z, n_angle = geo["Z"], geo["n_angle"]
+    mh = slice(mh_min, mh_max)
+
+    m5 = positive(ds)
+    cls_masses = [collapse(np.where((ndat >= lo) & (ndat < hi), m5, 0.), mh, alpha) for lo, hi in zip(ndat_edges[:-1], ndat_edges[1:])]
+    data     = collapse(m5, mh, alpha)
+    counts   = collapse(ndat, mh, alpha)
+    data_err = collapse(ds_poisson, mh, alpha, quad = True) if ds_poisson is not None else None
+
+    r_edges   = np.arange(0, r_max + n_step, n_step)
+    r_centers = 0.5 * (r_edges[:-1] + r_edges[1:])
+    n_bins    = len(r_centers)
+
+    acc     = np.zeros(n_bins)
+    acc_cls = np.zeros((len(cls_masses), n_bins))
+    acc_dat = np.zeros(n_bins)
+    acc_sq  = np.zeros(n_bins)
+    acc_var = np.zeros(n_bins)
+    acc_max = np.zeros(n_bins)
+
+    for i in range(data.shape[0]):
+        R_c = cyl_R(geo, i).ravel()
+        F   = cell_bin_fractions(R_c, ~np.isnan(R_c) & (np.abs(Z[i].ravel()) < 2), r_edges, n_angle)
+        W   = F * data[i].ravel()[:, None] # mass each cell puts in each annulus
+        acc     += W.sum(axis = 0)
+        acc_sq  += (W**2).sum(axis = 0)
+        acc_max  = np.maximum(acc_max, W.max(axis = 0))
+        acc_dat += F.T @ counts[i].ravel()
+        for c, m in enumerate(cls_masses):
+            acc_cls[c] += F.T @ m[i].ravel()
+        if data_err is not None:
+            s = np.where(data[i].ravel() > 0, np.nan_to_num(data_err[i].ravel()), 0.)
+            acc_var += (F**2 * s[:, None]**2).sum(axis = 0)
+
+    area = np.pi * (r_edges[1:]**2 - r_edges[:-1]**2)
+    with np.errstate(invalid = "ignore", divide = "ignore"):
+        out = {"r": r_centers,
+               "sigma": acc / area,
+               "sigma_cls": acc_cls / area,
+               "sigma_dat": acc_dat / area,
+               "m_per_star": acc / acc_dat,
+               "n_eff": acc**2 / acc_sq,
+               "max_frac": acc_max / acc,
+               "frac_err": np.sqrt(acc_var) / acc if data_err is not None else np.full(n_bins, np.nan),
+               "ndat_edges": np.array(ndat_edges, dtype = float)}
+    return out
+
 # Plot 12 (top): half-mass radius (cylindrical, |Z| < 2 kpc)
 #
 # Uncertainties (returned as positive +err, -err):

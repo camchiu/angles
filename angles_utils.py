@@ -42,8 +42,8 @@ def inv_trans_action(action):
 ############### DATA ################
 #####################################
 
-J_data = np.load("data/data_25_gap_combined_dist/J_full.npy")
-T_data = np.load("data/data_25_gap_combined_dist/T_full.npy")
+J_data = np.load("data/J_full.npy")
+T_data = np.load("data/T_full.npy")
 
 T_sorted = None
 bin_starts = None
@@ -384,6 +384,24 @@ def get_circularity(J):
 
     return circularity
 
+def get_circularity_xv(xv):
+    # same as get_circularity, but from known phase-space points [x,y,z,vx,vy,vz] (N, 6)
+    # no torus mapping needed, so much faster
+
+    x = xv[:, :3]
+    v = xv[:, 3:]
+
+    # total energy
+    E = mwpot.potential(x) + 0.5 * np.sum(v**2, axis = 1)
+    Lz = np.cross(x,v)[:, 2]
+
+    # Now interpolate Lz of an orbit with the same total energy, but perfectly circular
+    Lz_circular_atenergy = np.interp(E, Ecircs, Lzcircs)
+
+    circularity = Lz / Lz_circular_atenergy # should be between -1 and 1
+
+    return circularity
+
 def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50):
     n_total = n_pixel ** n_dim
     Delta = 2 * np.pi / n_pixel
@@ -447,7 +465,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
     act_ang = np.hstack((act, ang))
     xv_out = action_mapper(point=act_ang, frequencies=False)
 
-    circularity = get_circularity(act.T)
+    circularity = get_circularity_xv(xv_out) # exact E from the mapped x, v, as for the data (2-format-data.py)
     xv_out = np.hstack((xv_out, circularity.reshape(-1, 1)))
 
     x, y, z    = xv_out[:, 0], xv_out[:, 1], xv_out[:, 2]
