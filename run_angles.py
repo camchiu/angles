@@ -156,6 +156,14 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     timer = {stage: 0. for stage in TIMING_STAGES}
 
     for kk in range(nbin_J[2]):
+        # An action bin with no star in any population gets no mass, so its orbit model is not needed: skip the torus
+        # mapping and the dust query (about two thirds of all bins). Its outputs are those of an empty bin (masses NaN,
+        # Ndat and SF 0, goodness of fit NaN); its reprojection maps stay 0, as for a bin whose torus mapping fails.
+        if angles_utils.counts5d[ii, jj, kk].sum() == 0:
+            for arr in (MJi_local, MJierr_local, MJ_local, MJerr_local, MJr_local, MJrerr_local):
+                arr[kk] = np.nan
+            continue
+
         # query dust for action
         action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
         # one independent action tuple per angle cell (J_patch = NANG**3): averages P over the action bin with
