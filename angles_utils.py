@@ -1,4 +1,5 @@
 # import statements
+import time
 import numpy as np
 import pandas as pd
 
@@ -389,13 +390,26 @@ def get_circularity(J):
 
     return circularity
 
-def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50):
+def add_time(timer, key, t_start):
+    # accumulate wall time since t_start under timer[key] (timer = None: no timing); returns the current time
+    t_now = time.perf_counter()
+    if timer is not None:
+        timer[key] = timer.get(key, 0.) + (t_now - t_start)
+    return t_now
+
+def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50, rng=None, timer=None):
+    # rng: numpy Generator for the action and angle draws (run_angles passes one seeded per action bin; None: a fresh,
+    # unseeded one). timer: dict accumulating wall time under "orbit" (torus mapping, coordinates) and "dust".
+    if rng is None:
+        rng = np.random.default_rng()
+    t0 = time.perf_counter()
+
     n_total = n_pixel ** n_dim
     Delta = 2 * np.pi / n_pixel
     bin_idx = np.indices((n_pixel,) * n_dim).reshape(n_dim, -1).T
 
     def sample_angles_stratified():
-        offset = np.random.uniform(0, Delta, size=bin_idx.shape)
+        offset = rng.uniform(0, Delta, size=bin_idx.shape)
         return bin_idx * Delta + offset
 
     if J_patch == 1:
@@ -404,9 +418,10 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
                             action_trans[2]])
         J_tuples = action.reshape(1, n_dim)
 
-        test_ang = np.random.uniform(0, 2 * np.pi, size=(1, n_dim))
+        test_ang = rng.uniform(0, 2 * np.pi, size=(1, n_dim))
         test_xv = action_mapper(point=np.hstack((J_tuples, test_ang)), frequencies=False)
         if np.isnan(test_xv).any() or test_xv[0, 1] == 0:
+            add_time(timer, "orbit", t0)
             return [0], [0], np.full(n_total, np.nan), [0]
 
         act = np.broadcast_to(J_tuples, (n_total, n_dim))
@@ -417,16 +432,16 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
         Jphi_lims = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
 
         def draw_tuples(n):
-            Jr = np.random.uniform(Jr_lims[0], Jr_lims[1], size=n)
-            Jz = np.random.uniform(Jz_lims[0], Jz_lims[1], size=n)
-            Jp = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size=n)
+            Jr = rng.uniform(Jr_lims[0], Jr_lims[1], size=n)
+            Jz = rng.uniform(Jz_lims[0], Jz_lims[1], size=n)
+            Jp = rng.uniform(Jphi_lims[0], Jphi_lims[1], size=n)
             return np.column_stack((Jr, Jz, Jp))
 
         J_tuples = draw_tuples(J_patch)
         confirmed_good = np.empty((0, n_dim))
 
         for _ in range(max_retries):
-            test_ang = np.random.uniform(0, 2 * np.pi, size=(len(J_tuples), n_dim))
+            test_ang = rng.uniform(0, 2 * np.pi, size=(len(J_tuples), n_dim))
             test_xv = action_mapper(point=np.hstack((J_tuples, test_ang)), frequencies=False)
             bad = np.isnan(test_xv).any(axis=1) | (test_xv[:, 1] == 0)
 
@@ -439,6 +454,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
 
         if len(confirmed_good) == 0:
             # never found even one good tuple across all retries -> truly give up
+            add_time(timer, "orbit", t0)
             return [0], [0], np.full(n_total, np.nan), [0]
 
         # tile whatever good tuples we have (could be fewer than J_patch) to fill the grid
@@ -446,7 +462,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
 
     # bin-stratified angles, shuffled to break bin<->row-order correlation
     ang = sample_angles_stratified()
-    perm = np.random.permutation(n_total)
+    perm = rng.permutation(n_total)
     ang = ang[perm]
 
     act_ang = np.hstack((act, ang))
@@ -462,8 +478,10 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
     coord = SkyCoord(x=x * u.kpc, y=y * u.kpc, z=z * u.kpc,
                       v_x=vx * kms, v_y=vy * kms, v_z=vz * kms, frame="galactocentric")
     l, b, dist_kpc = coord.galactic.l.deg, coord.galactic.b.deg, coord.galactic.distance.kpc
+    t0 = add_time(timer, "orbit", t0)
 
     E = query_dust(l, b, dist_kpc)
+    add_time(timer, "dust", t0)
 
     return coord, act_ang, xv_out, E
 

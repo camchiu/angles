@@ -5,6 +5,7 @@ os.environ["MKL_NUM_THREADS"]="1"
 os.environ["OPENBLAS_NUM_THREADS"]="1"
 
 import sys
+import time
 import numpy as np
 import gc
 import angles_utils
@@ -71,17 +72,29 @@ for mm in range(nbin_mh):
         # save to cache
         iso_cache[(mm, alpha)] = iso
 
+# The action and angle draws of action bin (ii, jj, kk) come from a numpy Generator seeded with (RNG_SEED, ii, jj, kk).
+# Results then do not depend on which worker runs a bin or in what order, a resumed run reproduces the bins it redoes,
+# and forked workers no longer share the parent's global random state (with fork, every worker started from the same
+# state, so different bins drew identical random numbers and their Monte Carlo errors were correlated).
+RNG_SEED = 37
+
+# wall time per action column (ii, jj) by stage, saved to timing.npy: torus mapping and coordinates, dust query,
+# selection function, data histograms and normalisation
+TIMING_STAGES = ("orbit", "dust", "selection", "data")
+
 MJi = MJierr = MJ = MJerr = MJr = MJrerr = None
 GOFchi2 = None
 Ndat = SF = None
 X = Y = Z = None
 VX = VY = VZ = None
 done = None
+TIMING = None
 
 stat_shape = (nbin_J[0], nbin_J[1], nbin_J[2], nbin_mh, 3)
 gof_shape  = stat_shape + (3,) # chi2 of the 1D angle projections (theta_r, theta_z, theta_phi)
 map_shape  = (nbin_J[0], nbin_J[1], nbin_J[2], NANG ** 3)
 done_shape = (nbin_J[0], nbin_J[1])
+timing_shape = (nbin_J[0], nbin_J[1], len(TIMING_STAGES))
 
 # run workers
 def open_out(name, dtype, shape):
@@ -97,7 +110,7 @@ def init_worker():
     global Ndat, SF, GOFchi2
     global X, Y, Z
     global VX, VY, VZ
-    global done
+    global done, TIMING
 
     MJi = np.load(f"output/run{run}/MJi.npy", mmap_mode="r+")
     MJierr = np.load(f"output/run{run}/MJierr.npy", mmap_mode="r+")
@@ -119,6 +132,7 @@ def init_worker():
     VZ = np.load(f"output/run{run}/VZ.npy", mmap_mode="r+")
 
     done = np.load(f"output/run{run}/done.npy", mmap_mode="r+")
+    TIMING = np.load(f"output/run{run}/timing.npy", mmap_mode="r+")
 
 def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     MJi_local   = np.zeros((nbin_J[2], nbin_mh, 3))
@@ -139,12 +153,16 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
     VY_local    = np.zeros((nbin_J[2], NANG**3))
     VZ_local    = np.zeros((nbin_J[2], NANG**3))
 
+    timer = {stage: 0. for stage in TIMING_STAGES}
+
     for kk in range(nbin_J[2]):
         # query dust for action
         action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
         # one independent action tuple per angle cell (J_patch = NANG**3): averages P over the action bin with
         # NANG**3 draws, and makes the cells independent, which model_sum_variance (MJerr) assumes
-        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
+        rng = np.random.default_rng([RNG_SEED, ii, jj, kk])
+        coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3,
+                                                              rng = rng, timer = timer)
 
         # save action/angle reprojections
         if (coord == [0]): # agama failed
@@ -164,7 +182,9 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                     aa = {"loa": 0, "hia": 1, "gap": 2}[alpha]
 
                     # data
+                    t0 = time.perf_counter()
                     T_hist = angles_utils.get_data_fast(ii, jj, kk, mm, alpha, J_vals, J_binning, mh_binning, Jlims, tbin = NANG, plot_cut = 0, plot_angle = 0)
+                    t0 = angles_utils.add_time(timer, "data", t0)
 
                     # J_masses rows: initial (created), living, remnant mass; columns: value, error
                     sf_grid_sum = np.zeros_like(T_hist)
@@ -178,6 +198,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                         # model
                         sf_grid_sum = angles_utils.model_J_sf(action, coord, act_ang, xv_out, E, isochrone, n_pixel = NANG, plot = 0,
                                                               mh_bin = mh_vals[mm]) # [M/H] dependence of abundance completeness
+                        t0 = angles_utils.add_time(timer, "selection", t0)
 
                         if np.nansum(sf_grid_sum) == 0: # data, but the model predicts no stars
                             J_masses = np.zeros((3, 2))
@@ -185,6 +206,7 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                         else:
                             __, J_masses, __, gof = angles_utils.norm_factor(T_hist, sf_grid_sum, isochrone, action, tbin = NANG, plot = 0)
                             GOFchi2_local[kk, mm, aa] = [gof[ax]["chi2"] for ax in range(3)]
+                        angles_utils.add_time(timer, "data", t0)
 
                     MJi_local[kk, mm, aa], MJierr_local[kk, mm, aa] = J_masses[0]
                     MJ_local[kk, mm, aa], MJerr_local[kk, mm, aa]   = J_masses[1]
@@ -194,8 +216,9 @@ def run_met_bin(ii, jj, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_vals):
                     SF_local[kk, mm, aa]     = np.nansum(sf_grid_sum)
 
     gc.collect()
+    timing = np.array([timer[stage] for stage in TIMING_STAGES])
     return (MJ_local, MJerr_local, MJr_local, MJrerr_local, Ndat_local, SF_local, X_local, Y_local, Z_local, VX_local, VY_local, VZ_local,
-            MJi_local, MJierr_local, GOFchi2_local)
+            MJi_local, MJierr_local, GOFchi2_local, timing)
 
 def create_vals(n_ii, n_jj):
     # create vals
@@ -237,10 +260,11 @@ def run_loop(output):
     MJi[ii, jj]    = res[12]
     MJierr[ii, jj] = res[13]
     GOFchi2[ii, jj] = res[14]
+    TIMING[ii, jj] = res[15]
 
     done[ii, jj] = 1
 
-    print(f"DONE {ii} {jj}", flush=True)
+    print(f"DONE {ii} {jj} [s] " + " ".join(f"{stage} {t:.1f}" for stage, t in zip(TIMING_STAGES, res[15])), flush=True)
 
     return ii, jj
 
@@ -251,7 +275,18 @@ if __name__ == "__main__":
     angles_utils.init_dust()
     angles_utils.init_agama()
 
-    n = 64
+    # worker processes: ANGLES_NPROC (default 64)
+    n = int(os.environ.get("ANGLES_NPROC", 64))
+
+    # ANGLES_COLUMNS="ii,jj;ii,jj;..." runs only those action columns (timing and regression tests); use a separate
+    # run name for such tests, since a later full run in the same directory would resume them
+    columns = os.environ.get("ANGLES_COLUMNS", "").strip()
+    if columns:
+        columns = [tuple(int(v) for v in c.split(",")) for c in columns.split(";") if c.strip()]
+        assert all(len(c) == 2 and 0 <= c[0] < nbin_J[0] and 0 <= c[1] < nbin_J[1] for c in columns), \
+            f"ANGLES_COLUMNS: expected 'ii,jj;ii,jj' with 0 <= ii < {nbin_J[0]}, 0 <= jj < {nbin_J[1]}"
+        print(f"ANGLES_COLUMNS: running {len(columns)} action columns only", flush = True)
+
     os.makedirs(f"output/run{run}", exist_ok = True)
     MJi   = open_out("MJi",   np.float64, stat_shape)
     MJierr= open_out("MJierr", np.float64, stat_shape)
@@ -273,17 +308,20 @@ if __name__ == "__main__":
     VZ = open_out("VZ", np.float32, map_shape)
 
     done = open_out("done", np.uint8, done_shape)
+    TIMING = open_out("timing", np.float64, timing_shape)
     if done.any(): # outputs are resumed, not overwritten: an old run directory would silently be reused
         print(f"RESUMING output/run{run}: {int(done.sum())} of {done.size} action columns already done", flush = True)
 
     with multiprocessing.Pool(processes = n, initializer = init_worker, maxtasksperchild = 20) as pool:
-        loop_vals = create_vals(nbin_J[0], nbin_J[1])
-    
+        loop_vals = columns if columns else create_vals(nbin_J[0], nbin_J[1])
+
         for count, (ii, jj) in enumerate(pool.imap_unordered(run_loop, loop_vals), start=1):
             print(f"Finished {count}/{len(loop_vals)}: {ii} {jj}", flush=True)
-        
+
     # explicit flush before trusting the file on disk
-    for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ):
+    for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ, TIMING):
         arr.flush()
-            
+
+    total = TIMING.sum(axis = (0, 1))
+    print("core time by stage [h]: " + " ".join(f"{stage} {t / 3600:.1f}" for stage, t in zip(TIMING_STAGES, total)), flush = True)
     print(np.nansum(MJ) / 1e10)
