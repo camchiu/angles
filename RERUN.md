@@ -15,6 +15,8 @@ is shared separately). Each commit message explains its problem, change and test
 | `41f872c`, `099a5be` | CatWISE crossmatch completeness, P(in A23 Table 1 \| XP and RV), as a third factor | **no** |
 | `e43ebec` | Archive downloads detect the silent 50,000-row cap and split capped chunks | **no** |
 | `b03e45c` | Merge of `main`, with the fixes above ported into `sf_utils.py` | |
+| `d1532f4` | Random draws seeded per action bin (forked workers shared one random state); stage timing; slice runs | **no** |
+| `72f8ebd`, `088003c` | Speed: skip action bins with no stars; exact fast path for the selection function | **no** |
 
 ## Steps
 
@@ -59,7 +61,16 @@ For a checkout that has already run `main`'s pipeline:
      - P(pass parallax cut) new/old about 0.84 at R < 2 kpc, rising to 0.98 at 8-10 kpc (figure 10).
    - If it prints `WARNING: held-out optimum differs`, copy the printed settings into the top of `sf_utils.py` and
      repeat step 4.
-6. **Run the model**, one run per age relation:
+6. **Time a slice first** (three action columns: dense disk, intermediate, sparse high J):
+
+   ```bash
+   ANGLES_COLUMNS="8,4;20,10;40,20" python run_angles.py 90_mid
+   ```
+
+   - Each `DONE` line prints the seconds spent on torus mapping (`orbit`), `dust`, `selection` and `data`. Please
+     send us `output/run90_mid/timing.npy` and those lines; they decide whether further speed-ups are worth it.
+   - `ANGLES_NPROC` sets the number of worker processes (default 64).
+7. **Run the model**, one run per age relation:
 
    ```bash
    python run_angles.py 37_mid
@@ -79,7 +90,8 @@ For a checkout that has already run `main`'s pipeline:
      tell us before reducing it, since MJerr depends on it.
    - Parallax-error systematic: set `PLX_INFLATE = False` in `sf_utils.py`, run `python run_angles.py 38_mid`, and
      set it back. No rebuild is needed.
-7. **Regenerate the figures.** Point `profiles.py` and the notebooks at the new run directories and regenerate every
+   - Each run ends by printing core hours per stage; `timing.npy` holds them per action column.
+8. **Regenerate the figures.** Point `profiles.py` and the notebooks at the new run directories and regenerate every
    paper figure from them. Notebook calls to the model without `mh_bin` leave out the [M/H] correction.
 
 ## Without the shared file
@@ -100,6 +112,8 @@ resumable), matches them to Table 1, and writes `a23_counts.npz`.
 - **[M/H] correction:** in the inner plane, metal-rich masses fall by about 13% and metal-poor masses rise by about
   20%; at high latitude the correction is close to 1.
 - **MJerr grows** where the model's action sampling dominated, which `J_patch = NANG` underestimates.
+- The speed-ups change nothing beyond floating-point precision. The per-bin random seeds change the model's random
+  numbers, so values move within their Monte Carlo errors, which are no longer correlated between bins.
 
 ## Not fixed on this branch (see the report)
 
