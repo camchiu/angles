@@ -1,0 +1,1 @@
+This repository contains the analysis and figure generation source code used in Chiu+2026 for measuring the Milky Way's stellar density as a function of orbit and metallicity from Gaia DR3 data. If you have any questions, comments, or ideas, please contact the corresponding author: Camille Chiu (cachiu@mpia.de).

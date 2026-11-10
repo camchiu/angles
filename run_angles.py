@@ -12,16 +12,16 @@ import multiprocessing
 
 ### set up ###
 # slice by action
-edges = np.concatenate([np.arange(0, 16, 0.5), np.arange(16, 33, 1), np.arange(32, 68, 4), np.array([128])])
-edges = np.unique(edges)
-J_binning = [edges, edges, np.linspace(-5000, 3000, 81)]
+# edges = np.concatenate([np.arange(0, 16, 0.5), np.arange(16, 33, 1)])
+# edges = np.unique(edges)
+# J_binning = [edges, edges, np.linspace(-5000, 3000, 81)]
+# Jlims = np.array([[0, 32], [0, 32], [-5000, 3000]])
+# nbin_J = [len(J_binning[0])-1, len(J_binning[1])-1, len(J_binning[2])-1]
+
+edges = np.concatenate([np.arange(0, 16, 1), np.arange(16, 32, 2)])
+J_binning = [edges, edges, np.linspace(-5000, 3000, 41)]
 Jlims = np.array([[0, 32], [0, 32], [-5000, 3000]])
 nbin_J = [len(J_binning[0])-1, len(J_binning[1])-1, len(J_binning[2])-1]
-
-# Jlims = np.array([[0, 16], [0, 16], [-5000, 3000]])
-# nbin_J = [4, 4, 4]
-# Jdata = np.load("data/cut_data/Jdata_25_gap/J_hia_mh20.npy")
-# Jdata_hist, J_binning = np.histogramdd(Jdata, bins = nbin_J, range = Jlims)
 
 J_vals = [np.array([(J_binning[0][i] + J_binning[0][i+1]) / 2 for i in range(len(J_binning[0]) - 1)]),
           np.array([(J_binning[1][i] + J_binning[1][i+1]) / 2 for i in range(len(J_binning[1]) - 1)]),
@@ -34,9 +34,12 @@ mh_binning = np.round(mh_binning, 1)
 mh_vals = np.array([(mh_binning[i] + mh_binning[i+1]) / 2 for i in range(len(mh_binning) - 1)]) # mh_binning[:-1]
 
 ##############
-NANG = 20
-run = "37_mid"   # <number>_<mid / ep / em>: the suffix sets the age-metallicity relation used
+NANG = 30
+run = "42double_mid"   # <number>_<mid / ep / em>: the suffix sets the age-metallicity relation used
+pot = "PriceWhelan22_double" # potential
+data = "full_double" # data
 ##############
+
 which_age = {"mid": "mid", "ep": "upper", "em": "lower"}[run.split("_")[1]]
 print(f"run{run}: {which_age} ages", flush = True)
 
@@ -139,7 +142,7 @@ def run_met_bin(ii, jj, kk, mh_vals, mh_binning, nbin_J, J_binning, Jlims, J_val
 
     # query dust for action
     action = [J_vals[0][ii], J_vals[1][jj], J_vals[2][kk]]
-    coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG**3)
+    coord, act_ang, xv_out, E = angles_utils.model_J_dust(action, J_binning = J_binning, J_bin = [ii, jj, kk], n_pixel = NANG, J_patch = NANG*10)
 
     # save action/angle reprojections
     if (coord == [0]): # agama failed
@@ -220,13 +223,12 @@ def run_loop(output):
 if __name__ == "__main__":
     multiprocessing.set_start_method("fork")
 
+    angles_utils.init_data(file = data)
     angles_utils.index_data(J_binning, mh_binning, nbin_J, nbin_mh)
     angles_utils.init_dust()
-    angles_utils.init_agama()
+    angles_utils.init_agama(potential = pot)
 
-    n = 64
-    n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() # CPUs this job may use
-    print(f"{n} workers, {n_cpu} CPUs available to this job", flush = True)
+    n = 78
     os.makedirs(f"output/run{run}", exist_ok = True)
     MJi   = open_out("MJi",   np.float64, stat_shape)
     MJierr= open_out("MJierr", np.float64, stat_shape)
@@ -273,8 +275,7 @@ if __name__ == "__main__":
                 frac = cost_done / cost_total if cost_total else 1
                 left = elapsed * (1 - frac) / frac if frac else np.nan
                 print(f"[{time.strftime('%m-%d %H:%M')}] {100 * frac:5.1f}% | bins with data {n_data_done}/{n_data} | "
-                      f"all bins {count}/{len(loop_vals)} | elapsed {elapsed / 3600:.1f} h | ~{left / 3600:.1f} h left | "
-                      f"{elapsed * n / max(n_data_done, 1):.0f} s per bin with data per worker | load {os.getloadavg()[0]:.0f}", flush=True)
+                      f"all bins {count}/{len(loop_vals)} | elapsed {elapsed / 3600:.1f} h | ~{left / 3600:.1f} h left", flush=True)
         
     # explicit flush before trusting the file on disk
     for arr in (MJi, MJierr, MJ, MJerr, MJr, MJrerr, Ndat, SF, GOFchi2, X, Y, Z, VX, VY, VZ):

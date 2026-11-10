@@ -75,8 +75,8 @@ clean = ((~in_gc) &
          (~np.isnan(table_concat["radial_velocity"])) &
          (table_concat["phot_bp_mean_mag"] < BP_lim) &
          (table_concat["phot_g_mean_mag"] > G_bright) &
-         (table_concat["mh"] > -2) & 
-         (table_concat["mh"] < 0.5) & 
+         (table_concat["mh_xgboost"] > -2) & 
+         (table_concat["mh_xgboost"] < 0.5) & 
          ~np.isnan(table_concat["am"]) &
          (table_concat["d_kpc"] > 0))
 
@@ -121,7 +121,7 @@ angles_utils.init_agama()
 table['circularity'] = angles_utils.get_circularity_xv(cartesian_datastack)
 
 # mask problematic stars
-prob = ((table["mh"] < -1) & 
+prob = ((table["mh_xgboost"] < -1) & 
         (table["circularity"] > 0.98) & 
         (table["phot_bp_mean_mag"] > 14.5))
 
@@ -138,12 +138,12 @@ afep_hia = np.array([0.28, 0.10])
 fehp_loa = np.array([-0.8, 0.07])
 afep_loa = np.array([0.21, 0.03])
 
-hia_line = np.interp(table['mh'], fehp_hia, afep_hia)
-loa_line = np.interp(table['mh'], fehp_loa, afep_loa)
+hia_line = np.interp(table['mh_xgboost'], fehp_hia, afep_hia)
+loa_line = np.interp(table['mh_xgboost'], fehp_loa, afep_loa)
 
-hia = (table['am'] > hia_line) & (table['mh'] >= fmid) & (table['mh'] <= fmax)
-loa = (table['am'] < loa_line) & (table['mh'] >= fmid) & (table['mh'] <= fmax)
-gap = ~hia & ~loa & (table['mh'] >= fmin) & (table['mh'] <= fmax)
+hia = (table['am'] > hia_line) & (table['mh_xgboost'] >= fmid) & (table['mh_xgboost'] <= fmax)
+loa = (table['am'] < loa_line) & (table['mh_xgboost'] >= fmid) & (table['mh_xgboost'] <= fmax)
+gap = ~hia & ~loa & (table['mh_xgboost'] >= fmin) & (table['mh_xgboost'] <= fmax)
 
 table["afe_label"] = ""
 table.loc[hia, "afe_label"] = "hia"
@@ -157,7 +157,7 @@ Jdata[:, 0] = np.sqrt(Jdata[:, 0])
 Jdata[:, 1] = np.sqrt(Jdata[:, 1])
 
 table["afe_num"] = table["afe_label"].map({"loa": 0, "hia": 1, "gap": 2})
-J_mh_aa_data = np.column_stack((Jdata, table["mh"].values, table["afe_num"].values))
+J_mh_aa_data = np.column_stack((Jdata, table["mh_xgboost"].values, table["afe_num"].values))
 
 np.save("data/gaia_data/J_full", J_mh_aa_data)
 np.save("data/gaia_data/T_full", Tdata)

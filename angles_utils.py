@@ -1,4 +1,6 @@
 # import statements
+from os import name
+
 import numpy as np
 import pandas as pd
 
@@ -42,13 +44,22 @@ def inv_trans_action(action):
 ############### DATA ################
 #####################################
 
-J_data = np.load("data/gaia_data/J_full.npy")
-T_data = np.load("data/gaia_data/T_full.npy")
-
 T_sorted = None
 bin_starts = None
 counts5d = None
 _IDX_SHAPE = None
+
+def init_data(file = "full"):
+    # load the star actions / angles data/gaia_data/J_<name>.npy and T_<name>.npy, e.g. "full" (default, computed in
+    # PriceWhelan22), "full_double" or "full_half" (in PriceWhelan22_double / _half: pair with the same init_agama potential).
+    # Call before index_data; switching files clears the previous index.
+    global J_data, T_data, data_name, T_sorted, bin_starts, counts5d, _IDX_SHAPE
+    J_data = np.load(f"data/gaia_data/J_{file}.npy")
+    T_data = np.load(f"data/gaia_data/T_{file}.npy")
+    data_name = file
+    T_sorted = bin_starts = counts5d = _IDX_SHAPE = None
+
+init_data("full")  # default on import, so J_data / T_data are available as before
 
 def index_data(J_binning, mh_binning, nbin_J, nbin_mh):
     global T_sorted, bin_starts, counts5d, _IDX_SHAPE
@@ -341,13 +352,15 @@ def vcirc_at_position(pot, pos):
     vc2 = -R * aR
     return float(np.sqrt(max(vc2, 0.0)))
 
-def init_agama():
+def init_agama(potential = "PriceWhelan22"):
+    # potential: name of an agama .ini file in data/, e.g. "PriceWhelan22" (default), "PriceWhelan22_double" or
+    # "PriceWhelan22_half" (disk mass x 2 or x 1/2)
     global mwpot
     global action_mapper
     global Ecircs
     global Lzcircs
 
-    mwpot = agama.Potential('data/PriceWhelan22.ini')
+    mwpot = agama.Potential(f'data/{potential}.ini')
     action_mapper = agama.ActionMapper(mwpot, tol=1e-1)
 
     xs = np.logspace(-1, 2.5, 100)
@@ -402,7 +415,7 @@ def get_circularity_xv(xv):
 
     return circularity
 
-def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=50):
+def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, max_retries=5):
     n_total = n_pixel ** n_dim
     Delta = 2 * np.pi / n_pixel
     bin_idx = np.indices((n_pixel,) * n_dim).reshape(n_dim, -1).T
@@ -425,13 +438,14 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
         act = np.broadcast_to(J_tuples, (n_total, n_dim))
 
     else:
-        Jr_lims   = inv_trans_action(J_binning[0][J_bin[0]]), inv_trans_action(J_binning[0][J_bin[0]+1])
-        Jz_lims   = inv_trans_action(J_binning[1][J_bin[1]]), inv_trans_action(J_binning[1][J_bin[1]+1])
+        # Jr, Jz limits stay in transformed space: sample uniformly there, then untransform the draws
+        Jr_lims   = J_binning[0][J_bin[0]], J_binning[0][J_bin[0]+1]
+        Jz_lims   = J_binning[1][J_bin[1]], J_binning[1][J_bin[1]+1]
         Jphi_lims = J_binning[2][J_bin[2]], J_binning[2][J_bin[2]+1]
 
         def draw_tuples(n):
-            Jr = np.random.uniform(Jr_lims[0], Jr_lims[1], size=n)
-            Jz = np.random.uniform(Jz_lims[0], Jz_lims[1], size=n)
+            Jr = inv_trans_action(np.random.uniform(Jr_lims[0], Jr_lims[1], size=n))
+            Jz = inv_trans_action(np.random.uniform(Jz_lims[0], Jz_lims[1], size=n))
             Jp = np.random.uniform(Jphi_lims[0], Jphi_lims[1], size=n)
             return np.column_stack((Jr, Jz, Jp))
 
@@ -454,8 +468,9 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
             # never found even one good tuple across all retries -> truly give up
             return [0], [0], np.full(n_total, np.nan), [0]
 
-        # tile whatever good tuples we have (could be fewer than J_patch) to fill the grid
-        act = confirmed_good[np.arange(n_total) % len(confirmed_good)]
+        # tile whatever good tuples we have (could be fewer than J_patch) to fill the grid, each used equally often,
+        # in random order so that no J is tied to a region of the angle grid
+        act = confirmed_good[np.random.permutation(np.arange(n_total) % len(confirmed_good))]
 
     # bin-stratified angles, shuffled to break bin<->row-order correlation
     ang = sample_angles_stratified()
@@ -480,7 +495,7 @@ def model_J_dust(action_trans, J_binning, J_bin, J_patch, n_pixel=30, n_dim=3, m
 
     return coord, act_ang, xv_out, E
 
-def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1):
+def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30, plot = 1, return_rows = False):
     if coord == [0]:
         return [0], [0], [0]
 
@@ -509,14 +524,32 @@ def model_J_sf(action_trans, coord, act_ang, xv_out, E, isochrone, n_pixel = 30,
         
         ___ = plot_utils.plot_ravel(0, action_trans, model_J, sf_grid_sum, isochrone, n_pixel = n_pixel, array_grid = ang, sum = True)
 
+    sf_rows = sf_grid_sum # per orbit point, in act_ang row order (for model_sum_variance)
     sf_grid_sum, __ = np.histogramdd(ang, bins = n_pixel, weights = sf_grid_sum.ravel(), 
                                      range = [[0, 2 * np.pi], [0, 2 * np.pi], [0, 2 * np.pi]])
 
+    if return_rows:
+        return sf_grid_sum, sf_rows
     return sf_grid_sum
 
-def model_sum_variance(model_grid):
+def model_sum_variance(model_grid, act_ang = None, sf_rows = None):
     # variance of sum(model_grid) from Monte Carlo sampling of orbit
-    # note: need J_patch = n_pixel**3
+    # with act_ang, sf_rows (from model_J_dust, model_J_sf(return_rows = True)) and fewer distinct J tuples than
+    # angle cells, the cells sharing a J are correlated, so group them by J: sum = sum_j g_j, with the g_j
+    # independent draws (ratio-estimator form, since tuples can cover unequal numbers of cells)
+    if (act_ang is not None) and (sf_rows is not None):
+        __, j_idx = np.unique(act_ang[:, :3], axis = 0, return_inverse = True)
+        j_idx = j_idx.ravel()
+        n_J = j_idx.max() + 1
+        if 1 < n_J < len(j_idx):
+            w = np.nan_to_num(sf_rows)
+            g = np.bincount(j_idx, weights = w, minlength = n_J)
+            n_cells = np.bincount(j_idx, minlength = n_J)
+            w_hat = w.sum() / len(w)
+            return n_J / (n_J - 1) * np.sum((g - n_cells * w_hat)**2)
+
+    # otherwise collapse 2x2x2 angle strata; exact for J_patch = n_pixel**3, and still conservative (~1.5x the
+    # seed-to-seed scatter) for J_patch = 500 in tests, where the per-J estimate above overestimates more (~3x)
     n = model_grid.shape[0]
     if (n % 2 != 0) or (model_grid.shape != (n, n, n)):
         raise ValueError(f"model_sum_variance needs an even, cubic angle grid; got {model_grid.shape}")
@@ -538,7 +571,7 @@ def chi2_gof(data_grid, model_grid, min_expected = 5):
                    "p": chi2.sf(chi2_val, dof), "stars_skipped": d[~ok].sum()}
     return out
 
-def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True):
+def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True, act_ang = None, sf_rows = None):
     # unravel data, model
     data = data_grid.ravel()
     model = model_grid.ravel()
@@ -554,7 +587,7 @@ def norm_factor(data_grid, model_grid, isochrone, action, tbin = 30, plot = True
     bestnorm = N_obs / N_mod
 
     # fractional error: Poisson on N_obs plus Monte Carlo sampling of model
-    frac_err = np.sqrt(1 / N_obs + model_sum_variance(model_grid) / N_mod**2)
+    frac_err = np.sqrt(1 / N_obs + model_sum_variance(model_grid, act_ang, sf_rows) / N_mod**2)
 
     # find mass of pixel
     nstar2mstar_created = np.median(isochrone["nstarmstar_created"])
